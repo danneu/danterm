@@ -765,6 +765,24 @@ struct TerminalStateSynchronizationTests {
         expectObservableState(replica, equals: source, phase: "printed")
     }
 
+    @Test("an open hyperlink pen does not leak onto the alternate screen's unlinked cells")
+    func hyperlinkPenDoesNotLeakIntoAlternatePaint() throws {
+        // Intent: the replica's alternate cells carry the source's links, and its pen the
+        //   source's pen.
+        // Why it exists: the primary's control state sent the open pen past the writer's
+        //   record of the current link, so the alternate paint never closed it and every
+        //   unlinked cell took the link (plan/2026-10-02-1848, entry 12).
+        var source = try #require(Terminal(columns: 6, rows: 3))
+        source.feed(Array("\u{1B}[?1049habc\u{1B}]8;;http://x\u{7}".utf8))
+        var replica = try replicate(source)
+        expectObservableState(replica, equals: source, phase: "synchronized")
+
+        let print = Array("d".utf8)
+        source.feed(print)
+        replica.feed(print)
+        expectObservableState(replica, equals: source, phase: "printed with the pen")
+    }
+
     @Test("a live alternate screen with a pending wrap on a row a resize drops can be synchronized")
     func resizedAlternatePendingWrapSynchronizes() async {
         // Intent: state sync encodes the live cursor after a row shrink clamped it upward.

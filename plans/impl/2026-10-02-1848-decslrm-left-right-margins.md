@@ -245,7 +245,11 @@ replanning, which is less than what nvim's full repaint costs today.
 - [x] 9. fix(terminal): CBT under origin mode stops at the left margin, as in xterm
 - [x] 10. fix(terminal): DECRC under origin mode no longer clamps to the top and left margins, as in xterm
 - [x] 11. fix(terminal): a resize that moves the cursor to another row clears its pending wrap
-- [ ] 12. perf(terminal): run the deferred PO8 benchmark for entries 2-11 against e381391b and record the verdicts. Measure 8a538a4a, 93894c07, and the final HEAD after entry 11, each against e381391b.
+- [x] 12. fix(terminal): state sync sends every hyperlink change through the writer, so the pen cannot leak into the alternate paint
+- [ ] 13. fix(terminal): a primary height shrink that pushes the cursor's row into scrollback clears its pending wrap
+- [ ] 14. fix(terminal): the pending wrap belongs to the terminal and survives a screen switch, as in xterm
+- [ ] 15. fix(terminal): narrowing the primary below the cursor's column keeps state sync's soft-wrap invariant
+- [ ] 16. perf(terminal): run the deferred PO8 benchmark for entries 2-11 against e381391b and record the verdicts. Measure 8a538a4a, 93894c07, and the final HEAD after entry 11, each against e381391b.
 
 ## Implementation notes
 
@@ -360,6 +364,22 @@ replanning, which is less than what nvim's full repaint costs today.
   first, so the clamp moves a row only when the cell under the wrap is gone.
   The fix works within the current per-screen pending-wrap model. It does
   not depend on the open ownership question in `## Out of scope findings`.
+- After commit 11, FU7 became entry 12. The benchmark moved to entry 13
+  and still measures the HEAD after entry 11.
+- Commit 12: the ideal fix routes every OSC 8 through the writer's tracked
+  setter, so its record of the current link is the replica's pen by
+  construction. The encoder's raw `hyperlinkSequence` is gone. Resetting
+  the record before the alternate paint was rejected: it would leave the
+  record wrong between that reset and the raw write. The pen is shared by
+  both screens, and only RIS resets it; the stream sends RIS first, while
+  the record is nil. One golden stream in `TerminalViewportRotationTests`
+  lost a redundant `OSC 8 ;;` that the old raw write sent. Style is not
+  changed: its raw writes stay, and `appendRows` forgets the style record
+  before each paint, so they cannot leak.
+- After commit 12, the user decided that the pending wrap belongs to the
+  terminal, as in xterm. That out-of-scope finding became entry 14 (first
+  added as 13). A review of 04de7cc6 then added entries 13 and 15. The
+  benchmark is now entry 16. It still measures the HEAD after entry 11.
 
 ### Review findings
 
@@ -458,6 +478,76 @@ A review of commit 93894c07 found two major bugs. Entries 4 and 5 fix them.
   slots too, so a pending wrap always sits on the row it was latched on.
   Also correct the invariant comment that commit 9172ae1d added to
   `appendPendingWrap`.
+- **Entry 12 (was FU7).** The hyperlink pen leaks into the alternate-screen
+  paint during state sync. Probe: `CSI ?1049h`, `abc`, `OSC 8 ;; http://x BEL`,
+  then sync. The replica's cells "abc" carry the link http://x, but the
+  source's carry none. Cause:
+  `TerminalStateSynchronizationEncoder.swift#appendControlState` for the
+  primary screen sends the hyperlink straight to the writer, so the writer's
+  record of the current link stays nil, and the alternate paint never resets
+  it. This predates the plan.
+- **Entry 14 (the user's decision: the pending wrap belongs to the
+  terminal).** A screen switch drops the pending wrap, but xterm keeps it.
+  Probe, 6x3: `abcdef`, `CSI ?47h`, `CSI ?47l`, `X`. DanTerm puts X at
+  (0,5); xterm wraps it onto row 1. Cause: `Terminal.swift#swapActiveScreen`
+  clears the wrap on both screens (commit 0949d14f).
+  - Survey. xterm: `references/xterm/ptyx.h` keeps `do_wrap` on `TScreen`,
+    which both screens share; `charproc.c#ToAlternate`, `#FromAlternate`
+    and `screen.c#SwitchBufs` never reset it; `cursor.c#CursorSave2` and
+    `#CursorRestore` save and restore `wrap_flag`. ghostty:
+    `Terminal.zig#switchScreenMode` copies the cursor, `pending_wrap`
+    included, through `Screen.zig#cursorCopy`. alacritty:
+    `term/mod.rs#swap_alt` clones the cursor. libvterm: `at_phantom` is per
+    terminal. All four keep the flag across a `?47` switch. kitty and foot
+    lose it only as a side effect of moving the cursor on entry. None of
+    them clears it on purpose.
+  - Design. Move `isPendingWrap` off `ScreenState` onto the terminal, next
+    to the live cursor that `swapActiveScreen` already carries. Then an
+    inactive screen can never hold a pending wrap, by construction. Delete
+    commit 0949d14f's two clears in `swapActiveScreen` and their comment.
+    Saved DECSC slots keep their own flag. The resize clamp from entry 11
+    runs once on the live cursor and once per slot, so the clearing for the
+    inactive screen in `resizeAlternateState` and the per-screen half of
+    `clampScreenCursorState` go away. The encoder reads the live flag from
+    the terminal. `appendRetainedAlternateScreen` needs no live-flag path.
+    The precondition comment on `appendPendingWrap` drops the "a screen
+    switch clears it on both screens" clause.
+  - The visible change: on 6 columns, `abcdef`, `CSI ?47h`, `CSI ?47l`, `X`
+    now wraps X onto the next line, as xterm, ghostty, and alacritty do.
+    Pin that with a test. Also run a state-sync round trip with a pending
+    wrap that crosses a switch.
+
+Review of 04de7cc6 (entry 11):
+
+- **Entry 13 (major, crash).** `Terminal.swift#resizeHeight` stops trimming
+  blank rows when a content row lies below the cursor. It then pushes rows
+  into scrollback through `displaced(_:)`, which moves a cursor on a dropped
+  row to row 0. That happens before `clampScreenCursorState` records
+  `cursorRow`, so the clamp sees no row change and keeps the wrap.
+  - Repro, an exit test that fails the precondition "pending wrap must be
+    backed by the cell that reached the margin": 6x5, `CSI 3;1 H`, `abcde`,
+    `あ`, `CSI 5;1 H`, `x`, `CSI 1;1 H`, `abcdef`, resize to 6x3, then read
+    `stateSynchronization`.
+  - Without the wide character it does not crash, but the wrap sits over a
+    blank cell: with `ghijk` in place of `abcde` `あ`, the cursor reports
+    (0,5) with a pending wrap.
+  - The saved slot of the primary screen has the same gap: 6x5, `abcdef`,
+    `ESC 7`, `CSI 5;1 H`, `x`, resize to 6x3, `ESC 8`, `X`. X wraps to (1,0)
+    from a row the slot never latched on.
+  - Ideal fix: give the clamp the row from before `resizePrimaryScreen`, so
+    every row move goes through one rule. The alternative is to clear the
+    wrap in `displaced(_:)` when a row leaves the screen. Do it for both the
+    live cursor and the saved slot.
+  - Update the precondition comment on `appendPendingWrap` so it names
+    every path that clears the wrap.
+  - Add tests for a primary height shrink, for the live cursor and for the
+    saved slot. The entry 11 tests cover only the alternate screen.
+- **Entry 15 (major, crash, older than this plan).** Repro: 6x3,
+  `CSI 1;3 H`, resize to 2x3, then read `stateSynchronization`. It fails the
+  encoder's precondition "a projected soft-wrapped row must reach its
+  margin". Second repro: 8x2, `CSI ?47h`, `ああ`, `CSI ?47l`, resize to 3x7.
+  Suspected cause: the row holding only the cursor that the refold opens in
+  `resizeWidth`.
 
 ## Follow Up
 
@@ -470,21 +560,12 @@ A review of commit 93894c07 found two major bugs. Entries 4 and 5 fix them.
   `ab`, `CSI 4 G`, `ab界`, `ESC 8`, `界`, then sync. Screen text matches
   (`"ab界b \n界    \n      "`), but the replica's cell geometry differs.
   This predates the plan: it diverges at e381391b too.
-- [ ] FU7. The hyperlink pen leaks into the alternate-screen paint during
-  state sync. Probe: `CSI ?1049h`, `abc`, `OSC 8 ;; http://x BEL`, then sync.
-  The replica's cells "abc" carry the link http://x, but the source's carry
-  none. Cause: `TerminalStateSynchronizationEncoder.swift#appendControlState`
-  for the primary screen sends the hyperlink straight to the writer, so the
-  writer's record of the current link stays nil, and the alternate paint
-  never resets it. This predates the plan.
 
 ## Out of scope findings
 
-- A screen switch drops the pending wrap, but xterm keeps it. In xterm,
-  `do_wrap` lives on `TScreen` and both screens share it; `ToAlternate`,
-  `FromAlternate` and `SwitchBufs` in `references/xterm/charproc.c` never
-  reset it. Probe, 6x3: `abcdef`, `CSI ?47h`, `CSI ?47l`, `X`. DanTerm puts
-  X at (0,5); xterm would wrap it onto row 1. Cause:
-  `Terminal.swift#swapActiveScreen` clears the wrap on the incoming screen.
-  Matching xterm is a design question: does the pending wrap belong to the
-  terminal or to each screen? It bears on commit 0949d14f. The user decides.
+- xterm's `references/xterm/screen.c#ScreenResize` never touches `do_wrap`,
+  so xterm keeps the wrap after any row clamp or column change. DanTerm
+  clears it when the cursor's row changes or the cursor is not on the last
+  column. That is defensible: otherwise xterm wraps from a cell that never
+  reached the margin. This is a known difference. Revisit it only if a
+  program depends on it.

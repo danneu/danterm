@@ -267,7 +267,7 @@ struct TerminalStateSynchronizationEncoder {
         appendModes(includeReplyEmittingModes: includeReplyEmittingModes, to: &writer)
         appendKittyKeyboardStack(for: targetScreen, to: &writer)
         writer.append(styleSequence(currentStyle))
-        writer.append(hyperlinkSequence(hyperlinkPen.flatMap { hyperlinkTargets[$0] }))
+        writer.setHyperlink(hyperlinkPen.flatMap { hyperlinkTargets[$0] })
         let liveColumnOrigin = modes.isOriginMode ? scrollingRectangle.columns.lowerBound : 0
         writer.append(cursorPosition(
             row: targetScreen.cursor.row,
@@ -278,7 +278,7 @@ struct TerminalStateSynchronizationEncoder {
         if targetScreen.isPendingWrap {
             appendLivePendingWrap(in: targetScreen, columnOrigin: liveColumnOrigin, to: &writer)
             writer.append(styleSequence(currentStyle))
-            writer.append(hyperlinkSequence(hyperlinkPen.flatMap { hyperlinkTargets[$0] }))
+            writer.setHyperlink(hyperlinkPen.flatMap { hyperlinkTargets[$0] })
         }
         appendSemanticState(targetScreen, to: &writer)
         writer.appendRowState(targetScreen.rows[targetScreen.cursor.row])
@@ -485,7 +485,7 @@ struct TerminalStateSynchronizationEncoder {
             columnOrigin: columnOrigin
         ))
         writer.append(styleSequence(style(for: cell.styleId)))
-        writer.append(hyperlinkSequence(cell.hyperlinkId.flatMap { hyperlinkTargets[$0] }))
+        writer.setHyperlink(cell.hyperlinkId.flatMap { hyperlinkTargets[$0] })
         writer.append(Array(String(describing: targetScreen.rows[position.row].scalars(of: cell)).utf8))
     }
 
@@ -667,11 +667,6 @@ struct TerminalStateSynchronizationEncoder {
             + "\u{1B}[" + TerminalSettingReport.selectCharacterProtection(style.protected)
     }
 
-    private func hyperlinkSequence(_ hyperlink: TerminalHyperlink?) -> String {
-        guard let hyperlink else { return "\u{1B}]8;;\u{7}" }
-        let parameter = hyperlink.explicitId.map { "id=\($0)" } ?? ""
-        return "\u{1B}]8;\(parameter);\(hyperlink.uri)\u{7}"
-    }
 
     /// Builds one canonical byte stream while suppressing redundant style and hyperlink changes.
     private struct StateSynchronizationWriter {
@@ -788,7 +783,10 @@ struct TerminalStateSynchronizationEncoder {
             style = next
         }
 
-        private mutating func setHyperlink(_ next: TerminalHyperlink?) {
+        /// The only way an OSC 8 reaches the stream, so `hyperlink` always names the replica's
+        /// pen and a skipped change is never a lost one. The replica's pen is shared by both
+        /// screens and only RIS, sent first while this record is nil, resets it.
+        mutating func setHyperlink(_ next: TerminalHyperlink?) {
             guard next != hyperlink else { return }
             if let next {
                 let parameter = next.explicitId.map { "id=\($0)" } ?? ""
