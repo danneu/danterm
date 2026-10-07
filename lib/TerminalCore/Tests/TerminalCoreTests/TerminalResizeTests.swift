@@ -740,6 +740,55 @@ struct TerminalResizeTests {
         expectValidGrid(terminal)
     }
 
+    @Test("a history line a display erase ends folds like a hard-ended row")
+    func eraseEndedHistoryLineFoldsToItsVisibleExtent() throws {
+        // Intent: when a display erase ends the line history is still printing, the line's
+        //   last row folds to its visible extent at any width, as it would if it had scrolled
+        //   off hard-ended.
+        // Why it exists: the open line kept its soft-wrapped row measured to full width, so
+        //   never-written blanks stayed cells and a narrower width folded them into extra
+        //   blank rows. A replica built by state sync admits the row hard-ended and does not.
+        // Scenario: plan/2026-10-02-1848/FU12.
+        var source = try #require(Terminal(columns: 6, rows: 1))
+        source.feed(Array("\u{1B}[2;6H\u{3042}\u{3042}\u{1B}[2J\u{3042}\u{3042}".utf8))
+        let sync = source.stateSynchronization
+        var replica = try #require(Terminal(columns: sync.columns, rows: sync.rows))
+        replica.feed(sync.bytes)
+
+        source.resize(columns: 3, rows: 2)
+        replica.resize(columns: 3, rows: 2)
+
+        // The erased line is one blank row; the second line folds to `    ああ` at width 3.
+        #expect(source.scrollbackRowCount == 2)
+        #expect(source.rowStructure == replica.rowStructure)
+        #expect(source.fullHistoryText == replica.fullHistoryText)
+        expectValidGrid(source)
+    }
+
+    @Test("a refolded history line a display erase ends keeps its hard end across a resize")
+    func eraseEndedRefoldedLineKeepsItsHardEnd() throws {
+        // Intent: the same rule for a line whose last row a refold left in history with
+        //   colored text: after the erase ends it, a resize folds it like a replica's copy.
+        // Why it exists: the full-width row kept a cell past its visible extent, so the next
+        //   width folded it into a soft-wrapped row the replica ends hard.
+        // Scenario: the review of 883e8e99, repro 2 of plan/2026-10-02-1848/FU12.
+        var source = try #require(Terminal(columns: 5, rows: 1))
+        source.feed(Array("\u{1B}[31ma\u{3042}ba\u{3042}b".utf8))
+        source.resize(columns: 9, rows: 5)
+        source.resize(columns: 6, rows: 4)
+        source.feed(Array("\u{1B}[2J".utf8))
+        let sync = source.stateSynchronization
+        var replica = try #require(Terminal(columns: sync.columns, rows: sync.rows))
+        replica.feed(sync.bytes)
+
+        source.resize(columns: 5, rows: 4)
+        replica.resize(columns: 5, rows: 4)
+
+        #expect(source.rowStructure == replica.rowStructure)
+        #expect(source.fullHistoryText == replica.fullHistoryText)
+        expectValidGrid(source)
+    }
+
     @Test("width growth pulls reflowed history into the viewport")
     func widthGrowthPullsHistory() throws {
         var terminal = try #require(Terminal(columns: 4, rows: 2))

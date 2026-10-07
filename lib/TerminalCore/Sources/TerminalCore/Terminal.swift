@@ -10189,7 +10189,7 @@ public struct Terminal: Equatable, Sendable {
     private mutating func severScrollbackWrapClaim() {
         guard history.store.hasOpenTailRecord else { return }
         invalidateInspection(inScrollbackRow: historyRowCount - 1)
-        mutateHistory { $0.closeOpenRecord() }
+        mutateHistory { $0.withdrawOpenTailWrapClaim() }
     }
 
     private mutating func restoreWrapClaimBeforeCursor() {

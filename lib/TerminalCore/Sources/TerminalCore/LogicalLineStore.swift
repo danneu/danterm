@@ -927,8 +927,9 @@ extension Terminal {
 
         /// Ends the open logical line, flushing the tail record's side tables into the arena.
         ///
-        /// This is `severScrollbackWrapClaim` under the new store, and the whole of it is one
-        /// header bit plus the tables the open record had been accumulating.
+        /// The whole of it is one header bit plus the tables the open record had been
+        /// accumulating. It assumes the last row is already measured as a line end: admission's
+        /// hard-ended row is, and `withdrawOpenTailWrapClaim` re-measures one that is not.
         mutating func closeOpenRecord() {
             resolvePendingMarginForClose()
             guard var record = openTailRecord() else { return }
@@ -938,6 +939,49 @@ extension Terminal {
             writeHeader(record, at: offset)
             writeCursor = arenaOffset(recordOffset(in: offset) + record.byteLength)
             clearOpenScratch()
+        }
+
+        /// Ends the open logical line because the live grid withdrew history's wrap claim, which
+        /// is `severScrollbackWrapClaim`.
+        ///
+        /// Admission measured the open line's last row as soft-wrapped, to full width, so its
+        /// never-written blanks are cells. Once the claim is gone that row ends the line, and
+        /// admission would have measured it as a hard-ended row: its visible extent, with the
+        /// styled run at the margin as the trailing fill (`GridRow.visibleExtent`). This
+        /// re-measures it that way before closing, so a closed record is in admission's form
+        /// whichever path closed it. Left as cells, the blanks folded into extra rows at a
+        /// narrower width, where a replica that admitted the row hard-ended had none.
+        ///
+        /// Only the last row's cells go, and the row always keeps one, so no display row count
+        /// changes. Admission's own close needs none of this, because it measured the row hard.
+        mutating func withdrawOpenTailWrapClaim() {
+            resolvePendingMarginForClose()
+            guard let record = openTailRecord(), record.cellCount > 0 else {
+                closeOpenRecord()
+                return
+            }
+            let offset = offsets[offsets.count - 1]
+            let index = offsets.count - 1
+            let last = lastRowRange(ofRecordAt: offset, cellCount: record.cellCount)
+            var row = Terminal.GridRow(cells: [])
+            row.cells.reserveCapacity(last.end - last.start)
+            for cellOffset in last.start..<last.end {
+                row.cells.append(
+                    cell(recordIndex: index, recordOffset: offset, record: record, cellOffset: cellOffset)
+                )
+            }
+            let extent = row.visibleExtent(columns: width)
+            // A row with no visible effect still holds its display row when the line has rows
+            // above it, as admission's `restoresBlankRow` does; its first cell is a blank in
+            // the fill's style or the default one, which is the cell admission would write.
+            let keptCells = extent.contentEnd == 0 && last.start > 0 ? 1 : extent.contentEnd
+            let newCellCount = last.start + keptCells
+            if newCellCount < record.cellCount {
+                cutTail(to: newCellCount, from: record.cellCount, at: offset)
+            }
+            setTrailingFillOnTail(extent.fillStyle)
+            closeOpenRecord()
+            evictToBudget()
         }
 
         /// Resumes appending to the last record, which is `restoreWrapClaimBeforeCursor`.
@@ -1326,10 +1370,12 @@ extension Terminal {
             }
         }
 
-        /// The cell range and row count of a record's last display row at the current width.
+        /// The cell range of a record's last display row at the current width, the record's
+        /// row count, and whether the row above the last one deferred a wide head to it.
         ///
-        /// One derivation for the width-change pull-back. `enumerateRows` always fires at least
-        /// once (`research/31/DD15`'s one-row floor), so the seeded defaults never survive.
+        /// One derivation for the width-change pull-back and the wrap-claim withdrawal.
+        /// `enumerateRows` always fires at least once (`research/31/DD15`'s one-row floor), so
+        /// the seeded defaults never survive.
         private func lastRowRange(
             ofRecordAt offset: Int,
             cellCount: Int

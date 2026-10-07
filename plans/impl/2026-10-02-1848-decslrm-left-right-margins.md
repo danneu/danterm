@@ -259,7 +259,8 @@ replanning, which is less than what nvim's full repaint costs today.
 - [x] 23. fix(terminal): state sync erases the row a deferred wide head opens in the default pen
 - [x] 24. fix(terminal): both history pull-backs leave the open tail's pending margin as admission does
 - [x] 25. test(terminal): rerun PO7's cut-frame half with an isolated copy of the user's nvim config
-- [ ] 26. perf(terminal): run the deferred PO8 benchmark for entries 2-11 against e381391b and record the verdicts. Measure 8a538a4a, 93894c07, and the final HEAD after entry 11, each against e381391b.
+- [x] 26. fix(terminal): a display erase that ends history's open line measures its last row as admission measures a hard-ended row
+- [ ] 27. perf(terminal): run the deferred PO8 benchmark for entries 2-11 against e381391b and record the verdicts. Measure 8a538a4a, 93894c07, and the final HEAD after entry 11, each against e381391b.
 
 ## Implementation notes
 
@@ -660,6 +661,27 @@ replanning, which is less than what nvim's full repaint costs today.
     5-8 KB, against 59-62 KB. With fully coalesced input, the count drops
     only from 2 to 1. This run did not reproduce the incident's 88 cut
     frames under either pacing.
+- After commit 25, the coordinator promoted FU12 to entry 26, named for its
+  root cause. The benchmark is now entry 27 and keeps its text.
+- Commit 26: the source was wrong, not the replica. Admission measures a
+  soft-wrapped row to full width, so the never-written blanks in the open
+  line's last row are cells. `CSI 2J` on live row 0 withdraws history's
+  wrap claim, and `closeOpenRecord` closed the line with those cells kept.
+  Admission never stores that for a hard-ended row, so a narrower width
+  folded the blanks into an extra row. The replica got the row hard-ended
+  and had none. ghostty agrees with the replica: its reflow trims an
+  unwrapped row's trailing empty cells
+  (`references/ghostty/src/terminal/PageList.zig#countTrailingEmptyCells`).
+  xterm does not reflow. The fix is a store operation,
+  `LogicalLineStore.swift#withdrawOpenTailWrapClaim`. It re-measures the
+  last row by admission's hard-row rule (`GridRow.visibleExtent`) before it
+  closes the line. Admission's own close keeps `closeOpenRecord` alone,
+  because it already measured the row hard, and the feed path should not
+  pay for a second walk. The review of 883e8e99 sent two more repros of
+  the same family. Repro 2 had this cause and is pinned as a second test.
+  Repro 1 has another cause and is logged under `## Out of scope findings`.
+  The reviewer's fuzz at its default seed went from 32 post-sync
+  differences to 23, still with 0 sync and 0 resize-text differences.
 
 ### Review findings
 
@@ -985,7 +1007,7 @@ Review of 3c3b3125 (entry 19):
   verdict in `Implementation notes`). The claim that cut frames drop sharply
   needs a setup whose baseline redraw for one step nears 64 KB, as the
   incident's did.
-- [ ] FU12. State sync diverges after a resize: 6x1, `CSI 2;6 H`, `ああ`,
+- [ ] FU12. (Promoted to entry 26.) State sync diverges after a resize: 6x1, `CSI 2;6 H`, `ああ`,
   `CSI 2 J`, `ああ`, sync, then resize both the source and the replica to
   3x2. The source keeps one more blank soft-wrapped history row than the
   replica. Root cause unknown (the entry 19 review's O2).
@@ -1020,3 +1042,23 @@ Review of 3c3b3125 (entry 19):
   `CSI ?6h CSI 2;2H` twice, `CSI ?1049h`, then sync. The replica's history
   row 2 (the `c` row, the open history tail's last row) has a blue fill;
   the source's has none. Without the final `CSI ?1049h` it round-trips.
+  It still diverges after entry 26. Likely root cause, from the review of
+  883e8e99: on the source, `?1049h` severs the seam. The severed branch of
+  `DisplayRowProjector.project` (its `margin(stored:…)` path) then returns
+  the stored row without its pending margin. The encoder still writes the
+  pending blank as `c ESC[1X` in blue, and the replica stores it as a real
+  blue cell. The fix belongs in the severed projection, which should still
+  show the pending blank. This is not a pull-back problem.
+- From the review of 883e8e99, repro 1 of the FU12 family: state sync drops
+  a history record's trailing fill when the fill paints no column at the
+  current width. Repro, 5x2: `abcdef`, `CSI 1;3 H`, `CSI 44m CSI K`,
+  resize to 2x1, sync, then resize both to 6x1. At 2x1 the source's record
+  is `ab` plus a blue fill, and `ab` fills the row, so the fill shows
+  nowhere and the replica's record gets none. At 6x1 the source's history
+  row has a blue fill and the replica's has none. Entry 26 does not fix
+  it: the record's cells are already in admission's form.
+- O1 from the review of 883e8e99: state sync turns a pending margin into a
+  fixed blank. Repro, 2x1: `aい`, `CSI 1;1 H x`, sync, then feed
+  `CSI 1;1 H い` to both. The source's history margin becomes a spacer
+  head; the replica's stays padding. The source kept the blank pending,
+  but the replica stored it as a cell when the follower was narrow.
