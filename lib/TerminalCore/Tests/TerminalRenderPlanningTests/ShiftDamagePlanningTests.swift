@@ -171,6 +171,39 @@ struct ShiftDamagePlanningTests {
         #expect(shifted == 0)
     }
 
+    @Test("a rectangle scroll replans every touched row", arguments: [false, true])
+    func rectangleScrollsPlanIdentically(withSelection: Bool) throws {
+        // Intent: a scroll narrower than the screen records row damage rather than a shift,
+        //   and the retained frame still equals a fresh one (plan/2026-10-02-1848/I8).
+        // Why it exists: a retained planner row is a whole row, so a shift recorded for a
+        //   rectangle move would reuse rows whose cells outside the margins never moved.
+        // Scenario: an editor window right of a file tree scrolls by LF, SU, SD, IL, and DL,
+        //   once bare and once under a selection that crosses the margin.
+        var terminal = try #require(Terminal(columns: 60, rows: 12))
+        prefill(&terminal, rows: 12)
+        terminal.feed(Array("\u{1B}[?69h\u{1B}[2;10r\u{1B}[20;50s\u{1B}[10;30H".utf8))
+        if withSelection {
+            terminal.setSelection(TerminalTextRange(
+                start: TerminalTextPosition(row: 4, column: 5),
+                end: TerminalTextPosition(row: 6, column: 40)
+            ))
+        }
+        var steps: [[UInt8]] = []
+        for _ in 0..<4 {
+            steps.append(Array("\n".utf8))
+            steps.append(Array("\u{1B}[S".utf8))
+            steps.append(Array("\u{1B}[2T".utf8))
+            steps.append(Array("\u{1B}[5;25H\u{1B}[L".utf8))
+            steps.append(Array("\u{1B}[M\u{1B}[10;30H".utf8))
+        }
+        let shifted = assertReuseEqualsScratch(
+            terminal: &terminal,
+            steps: steps,
+            context: "rectangle scroll, selection: \(withSelection)"
+        )
+        #expect(shifted == 0)
+    }
+
     @Test("mid-screen line edits translate the cursor bake correctly")
     func insertAndDeleteLinesAroundTheCursor() throws {
         // IL/DL with the cursor inside the shifted range is where the previous

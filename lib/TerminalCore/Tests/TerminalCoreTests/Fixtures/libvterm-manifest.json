@@ -195,13 +195,13 @@
         },
         {
           "name": "Linefeed in DECSTBM+DECSLRM",
-          "disposition": "out-of-scope",
-          "rationale": "DanTerm has no DECSLRM left/right margins, so line advance has no horizontal clip to apply."
+          "disposition": "adapted",
+          "rationale": "TerminalLeftRightMarginTests#libvtermLinefeedAndIndexInRectangle replays the case on libvterm's 80x25 screen and checks the moved rectangle against a cell model rather than the scrollrect callback."
         },
         {
           "name": "IND/RI in DECSTBM+DECSLRM",
-          "disposition": "out-of-scope",
-          "rationale": "DanTerm has no DECSLRM left/right margins, so IND and RI have no horizontal clip to apply."
+          "disposition": "adapted",
+          "rationale": "TerminalLeftRightMarginTests#libvtermLinefeedAndIndexInRectangle replays both scrolls and checks each moved rectangle against a cell model rather than the scrollrect callback."
         },
         {
           "name": "DECRQSS on DECSTBM",
@@ -210,13 +210,13 @@
         },
         {
           "name": "DECRQSS on DECSLRM",
-          "disposition": "out-of-scope",
-          "rationale": "DanTerm has no DECSLRM margins to report, so the request draws the invalid reply TerminalDECRQSSTests pins."
+          "disposition": "adapted",
+          "rationale": "TerminalLeftRightMarginTests#libvtermLinefeedAndIndexInRectangle asserts the same 10;40s reply after the preceding margin cases."
         },
         {
           "name": "Setting invalid DECSLRM with !DECVSSM is still rejected",
-          "disposition": "out-of-scope",
-          "rationale": "DanTerm implements neither DECSLRM nor DECLRMM, so there is no rejection rule to observe."
+          "disposition": "adapted",
+          "rationale": "TerminalLeftRightMarginTests#libvtermInvalidDECSLRMWithModeReset keeps the rejection but diverges on what survives it: libvterm stores margins while DECLRMM is reset, and DanTerm follows xterm, which resets them with the mode, so full width is reported."
         },
         {
           "name": "Scroll Down",
@@ -236,7 +236,7 @@
         {
           "name": "SD/SU in DECSTBM+DECSLRM",
           "disposition": "adapted",
-          "rationale": "scroll-region-up-down.json retains the full-width vertical-region half and drops the horizontal-margin clipping, which DanTerm has no DECSLRM margins to perform."
+          "rationale": "TerminalLeftRightMarginTests#libvtermScrollInRectangle replays the case, including the full-width scroll after DECLRMM resets, and checks each moved rectangle against a cell model."
         },
         {
           "name": "Invalid boundaries",
@@ -271,13 +271,13 @@
         },
         {
           "name": "ICH with DECSLRM",
-          "disposition": "out-of-scope",
-          "rationale": "DanTerm has no DECSLRM left/right margins, so the operation always spans the full row width."
+          "disposition": "adapted",
+          "rationale": "TerminalLeftRightMarginTests#libvtermCharacterEditsWithMargins checks the shift through the right margin against a cell model rather than the scrollrect callback."
         },
         {
           "name": "ICH outside DECSLRM",
-          "disposition": "out-of-scope",
-          "rationale": "DanTerm has no DECSLRM left/right margins, so there is no outside-margin guard to observe."
+          "disposition": "adapted",
+          "rationale": "TerminalLeftRightMarginTests#libvtermCharacterEditsWithMargins asserts the grid is unchanged."
         },
         {
           "name": "DCH",
@@ -286,13 +286,13 @@
         },
         {
           "name": "DCH with DECSLRM",
-          "disposition": "out-of-scope",
-          "rationale": "DanTerm has no DECSLRM left/right margins, so the operation always spans the full row width."
+          "disposition": "adapted",
+          "rationale": "TerminalLeftRightMarginTests#libvtermCharacterEditsWithMargins checks the shift through the right margin against a cell model rather than the scrollrect callback."
         },
         {
           "name": "DCH outside DECSLRM",
-          "disposition": "out-of-scope",
-          "rationale": "DanTerm has no DECSLRM left/right margins, so there is no outside-margin guard to observe."
+          "disposition": "adapted",
+          "rationale": "TerminalLeftRightMarginTests#libvtermCharacterEditsWithMargins asserts the grid is unchanged."
         },
         {
           "name": "ECH",
@@ -316,8 +316,8 @@
         },
         {
           "name": "IL with DECSTBM+DECSLRM",
-          "disposition": "out-of-scope",
-          "rationale": "DanTerm has no DECSLRM left/right margins, so IL always spans the full row width."
+          "disposition": "adapted",
+          "rationale": "TerminalLeftRightMarginTests#libvtermLineEditsWithMargins sets the CSI 5;15 r region the upstream case inherits and checks the moved rectangle against a cell model."
         },
         {
           "name": "DL",
@@ -336,8 +336,8 @@
         },
         {
           "name": "DL with DECSTBM+DECSLRM",
-          "disposition": "out-of-scope",
-          "rationale": "DanTerm has no DECSLRM left/right margins, so DL always spans the full row width."
+          "disposition": "adapted",
+          "rationale": "TerminalLeftRightMarginTests#libvtermLineEditsWithMargins sets the CSI 5;15 r region the upstream case inherits and checks the moved rectangle against a cell model."
         },
         {
           "name": "DECIC",
@@ -347,12 +347,12 @@
         {
           "name": "DECIC with DECSTBM+DECSLRM",
           "disposition": "out-of-scope",
-          "rationale": "DanTerm implements neither DECIC nor DECSLRM margins."
+          "rationale": "DanTerm does not implement DECIC, a VT420 editing function no hosted program uses (plan/2026-10-02-1848 non-goal)."
         },
         {
           "name": "DECIC outside DECSLRM",
           "disposition": "out-of-scope",
-          "rationale": "DanTerm implements neither DECIC nor DECSLRM margins."
+          "rationale": "DanTerm does not implement DECIC, a VT420 editing function no hosted program uses (plan/2026-10-02-1848 non-goal)."
         },
         {
           "name": "DECDC",
@@ -362,12 +362,12 @@
         {
           "name": "DECDC with DECSTBM+DECSLRM",
           "disposition": "out-of-scope",
-          "rationale": "DanTerm implements neither DECDC nor DECSLRM margins."
+          "rationale": "DanTerm does not implement DECDC, a VT420 editing function no hosted program uses (plan/2026-10-02-1848 non-goal)."
         },
         {
           "name": "DECDC outside DECSLRM",
           "disposition": "out-of-scope",
-          "rationale": "DanTerm implements neither DECDC nor DECSLRM margins."
+          "rationale": "DanTerm does not implement DECDC, a VT420 editing function no hosted program uses (plan/2026-10-02-1848 non-goal)."
         },
         {
           "name": "EL 0",
@@ -607,13 +607,13 @@
         },
         {
           "name": "Origin mode with DECSLRM",
-          "disposition": "out-of-scope",
-          "rationale": "DanTerm has no DECSLRM left/right margins, so origin mode is only ever bounded vertically."
+          "disposition": "adapted",
+          "rationale": "TerminalLeftRightMarginTests#libvtermOriginModeWithMargins sets the CSI 5;15 r region the upstream case inherits and asserts the same 4,19 origin."
         },
         {
           "name": "Origin mode bounds cursor to scrolling region",
           "disposition": "adapted",
-          "rationale": "state-mode.json re-establishes the vertical region and origin mode directly because the preceding DECSLRM case is out of scope."
+          "rationale": "state-mode.json re-establishes the vertical region and origin mode directly because the preceding DECSLRM case is replayed separately by TerminalLeftRightMarginTests."
         },
         {
           "name": "Origin mode without scroll region",

@@ -236,7 +236,7 @@ replanning, which is less than what nvim's full repaint costs today.
 
 - [x] 1. fix(terminal): IL/DL move the cursor to column 1 and ICH/DCH ignore the scroll region's rows, as in xterm
 - [x] 2. refactor(terminal): replace the row-only scroll region with a full-width scrolling rectangle
-- [ ] 3. feat(terminal): left/right margins (DECLRMM mode 69, DECSLRM) with reports, row damage, and state sync
+- [x] 3. feat(terminal): left/right margins (DECLRMM mode 69, DECSLRM) with reports, row damage, and state sync
 - [ ] 4. perf(terminal): run the deferred PO8 benchmark for entries 2 and 3 against e381391b and record the verdicts
 
 ## Implementation notes
@@ -255,3 +255,36 @@ replanning, which is less than what nvim's full repaint costs today.
   IL/DL column guard and left-margin cursor, and the full-width test for
   history. The column-limited row move, print, and cursor clipping stay in
   entry 3, where margins narrower than the screen can test them.
+- Commit 3: a review of commit 2 asked for the rectangle to be valid by
+  construction. Its edges are now read-only outside the type, and
+  `setRows`, `setColumns`, and `resetColumns` check every change against the
+  screen size, so a stored rectangle is never empty and never past the edge.
+- Commit 3: HT and CHT cap at the right margin even for a cursor already past
+  it, which moves that cursor left. That is xterm's `TabToNextStop`; ghostty
+  leaves the cursor in place. The plan takes xterm.
+- Commit 3: a wide character that does not fit before a wrap edge narrower
+  than the screen leaves the cell it could not fill alone, as xterm's
+  `dotext` does. At full width the derived wrap spacer stays as before.
+- Commit 3: ICH, DCH, insert-mode printing, and rectangle moves first blank
+  both halves of a wide pair that straddles either edge of the area
+  (`Terminal.swift#cutWidePairs`). The old after-move repair alone could pair
+  a moved head with a tail outside the area that it does not own.
+- Commit 3: the state-sync encoder replays a saved cursor that lies outside
+  the column margins before it sets them, and one inside them after, so DECOM
+  addressing never clamps the first and a pending wrap at the right margin
+  latches for the second.
+- Commit 3: OSC 133 prompt-head reclaim deletes whole rows, so it now runs only
+  while the rectangle spans the full width.
+- Commit 3: the libvterm and wezterm margin cases are ported as Swift tests in
+  `TerminalLeftRightMarginTests`, checked against a cell model on libvterm's
+  80x25 screen, not as JSON fixtures. The manifest marks them `adapted`.
+
+## Follow Up
+
+- [ ] FU1. Run PO7, the manual acceptance check: in a launched slot, compare a
+  baseline and a candidate build under nvim with a 30-column left split and a
+  matched scroll input, and report bytes per scroll step and frames cut at the
+  64 KB buffer limit. Entry 3 did not run it.
+- [ ] FU2. CBT under DECOM does not stop at the left margin. xterm clamps it
+  there (`references/xterm/tabs.c#TabToPrevStop`). The plan's origin-mode list
+  does not name CBT, so entry 3 left it alone.

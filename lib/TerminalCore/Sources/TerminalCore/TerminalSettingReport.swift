@@ -63,6 +63,13 @@ enum TerminalSettingReport {
         "\(region.lowerBound + 1);\(region.upperBound)r"
     }
 
+    /// DECSLRM: the left and right margins as one-based inclusive columns.
+    ///
+    /// Without margins this is the full width, which is also the sequence that re-establishes it.
+    static func setLeftAndRightMargins(_ columns: Range<Int>) -> String {
+        "\(columns.lowerBound + 1);\(columns.upperBound)s"
+    }
+
     private static func appendColor(
         _ color: TerminalColor,
         selector: Int,

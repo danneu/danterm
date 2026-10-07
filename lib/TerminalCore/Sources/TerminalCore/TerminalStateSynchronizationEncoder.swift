@@ -164,6 +164,7 @@ struct TerminalStateSynchronizationEncoder {
             writer.append(decPrivateModeSequence(.origin, enabled: false))
             writer.append(decPrivateModeSequence(.autoWrap, enabled: true))
             writer.append("\u{1B}[r")
+            writer.append(decPrivateModeSequence(.leftRightMargins, enabled: false))
             writer.append("\u{1B}[H")
             writer.appendRows(synchronizationRows(for: screen.rows), encoder: self)
             // The saved-cursor replay changes live cursor modes, so restore the shared modes.
@@ -260,21 +261,42 @@ struct TerminalStateSynchronizationEncoder {
             writer.append("\u{1B}[r")
         }
 
-        appendSavedCursor(targetScreen.control.savedCursor, in: targetScreen, to: &writer)
+        // The left/right margins take effect only now, after the grid paint, so no painted row
+        // wrapped at them. A saved cursor outside them was saved before they narrowed: it is
+        // replayed first, while the replica still spans the full width, so neither DECOM
+        // addressing nor the margins can clamp it. One inside them is replayed after, so a
+        // pending wrap at the right margin latches where it did in the source.
+        let savedCursor = targetScreen.control.savedCursor
+        let savedCursorIsInsideMargins = scrollingRectangle.columns.contains(savedCursor.position.column)
+        if savedCursorIsInsideMargins == false {
+            appendSavedCursor(savedCursor, in: targetScreen, columnOrigin: 0, to: &writer)
+        }
+        appendLeftRightMargins(to: &writer)
+        if savedCursorIsInsideMargins {
+            appendSavedCursor(
+                savedCursor,
+                in: targetScreen,
+                columnOrigin: savedCursor.isOriginMode ? scrollingRectangle.columns.lowerBound : 0,
+                to: &writer
+            )
+        }
         appendModes(includeReplyEmittingModes: includeReplyEmittingModes, to: &writer)
         appendKittyKeyboardStack(for: targetScreen, to: &writer)
         writer.append(styleSequence(currentStyle))
         writer.append(hyperlinkSequence(hyperlinkPen.flatMap { hyperlinkTargets[$0] }))
+        let liveColumnOrigin = modes.isOriginMode ? scrollingRectangle.columns.lowerBound : 0
         writer.append(cursorPosition(
             row: targetScreen.cursor.row,
             column: targetScreen.cursor.column,
-            originMode: modes.isOriginMode
+            originMode: modes.isOriginMode,
+            columnOrigin: liveColumnOrigin
         ))
         if targetScreen.isPendingWrap {
             appendPendingWrap(
                 at: targetScreen.cursor,
                 in: targetScreen,
                 originMode: modes.isOriginMode,
+                columnOrigin: liveColumnOrigin,
                 to: &writer
             )
             writer.append(styleSequence(currentStyle))
@@ -299,7 +321,7 @@ struct TerminalStateSynchronizationEncoder {
         writer.append(decPrivateModeSequence(.legacyAlternateScreen, enabled: true))
         // Capture screen-owned state before painting. Replaying a pending saved cursor or prompt
         // state can mutate its current row; the projected row pass then restores every row once.
-        appendSavedCursor(retained.control.savedCursor, in: retained, to: &writer)
+        appendSavedCursor(retained.control.savedCursor, in: retained, columnOrigin: 0, to: &writer)
         appendKittyKeyboardStack(for: retained, to: &writer)
         appendSemanticState(retained, to: &writer)
         writer.append(ansiModeSequence(.insert, enabled: false))
@@ -311,9 +333,26 @@ struct TerminalStateSynchronizationEncoder {
         writer.append(decPrivateModeSequence(.legacyAlternateScreen, enabled: false))
     }
 
+    /// Replays DECLRMM and the left/right margins. DECSLRM is reachable only while the mode is
+    /// set, so the mode goes first; a reset mode needs no margins, because resetting it
+    /// restores the full width.
+    private func appendLeftRightMargins(to writer: inout StateSynchronizationWriter) {
+        guard modes.isLeftRightMarginMode else {
+            writer.append(decPrivateModeSequence(.leftRightMargins, enabled: false))
+            return
+        }
+        writer.append(decPrivateModeSequence(.leftRightMargins, enabled: true))
+        writer.append(
+            "\u{1B}[" + TerminalSettingReport.setLeftAndRightMargins(scrollingRectangle.columns)
+        )
+    }
+
+    /// Replays one DECSC slot. `columnOrigin` is the left margin the replica holds while the
+    /// slot's DECOM addressing runs, which the caller knows from where it placed this replay.
     private func appendSavedCursor(
         _ saved: Terminal.SavedCursorState,
         in targetScreen: Terminal.ScreenState,
+        columnOrigin: Int,
         to writer: inout StateSynchronizationWriter
     ) {
         writer.append(decPrivateModeSequence(.origin, enabled: saved.isOriginMode))
@@ -326,13 +365,15 @@ struct TerminalStateSynchronizationEncoder {
         writer.append(cursorPosition(
             row: saved.position.row,
             column: saved.position.column,
-            originMode: saved.isOriginMode
+            originMode: saved.isOriginMode,
+            columnOrigin: columnOrigin
         ))
         if saved.isPendingWrap {
             appendPendingWrap(
                 at: saved.position,
                 in: targetScreen,
                 originMode: saved.isOriginMode,
+                columnOrigin: columnOrigin,
                 to: &writer
             )
             writer.append(styleSequence(saved.style))
@@ -366,6 +407,7 @@ struct TerminalStateSynchronizationEncoder {
         at position: Terminal.CellPosition,
         in targetScreen: Terminal.ScreenState,
         originMode: Bool,
+        columnOrigin: Int,
         to writer: inout StateSynchronizationWriter
     ) {
         let addressedColumn = targetScreen.rows[position.row].cell(at: position.column).kind
@@ -377,7 +419,8 @@ struct TerminalStateSynchronizationEncoder {
         writer.append(cursorPosition(
             row: position.row,
             column: addressedColumn,
-            originMode: originMode
+            originMode: originMode,
+            columnOrigin: columnOrigin
         ))
         writer.append(styleSequence(style(for: cell.styleId)))
         writer.append(hyperlinkSequence(cell.hyperlinkId.flatMap { hyperlinkTargets[$0] }))
@@ -540,9 +583,14 @@ struct TerminalStateSynchronizationEncoder {
         }
     }
 
-    private func cursorPosition(row: Int, column: Int, originMode: Bool) -> String {
+    private func cursorPosition(
+        row: Int,
+        column: Int,
+        originMode: Bool,
+        columnOrigin: Int = 0
+    ) -> String {
         let reportedRow = originMode ? row - scrollingRectangle.rows.lowerBound : row
-        return "\u{1B}[\(reportedRow + 1);\(column + 1)H"
+        return "\u{1B}[\(reportedRow + 1);\(column - columnOrigin + 1)H"
     }
 
     private func cursorStyleSequence(shape: TerminalCursorShape, blinking: Bool) -> String {

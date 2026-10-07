@@ -1079,6 +1079,7 @@ public struct Terminal: Equatable, Sendable {
         var isAlternateScrollMode = true
         var isOriginMode = false
         var isAutoWrapMode = true
+        var isLeftRightMarginMode = false
         var isCursorVisible = true
         var cursorShape = TerminalCursorShape.block
         var isCursorBlinking = false
@@ -1099,6 +1100,7 @@ public struct Terminal: Equatable, Sendable {
         case cursorBlink = 12
         case cursorVisible = 25
         case legacyAlternateScreen = 47
+        case leftRightMargins = 69
         case mouseClick = 1000
         case mouseDrag = 1002
         case mouseAnyMotion = 1003
@@ -1126,6 +1128,11 @@ public struct Terminal: Equatable, Sendable {
                 ModePolicy(state: .stored(\.isCursorBlinking))
             case .cursorVisible:
                 ModePolicy(state: .stored(\.isCursorVisible))
+            case .leftRightMargins:
+                ModePolicy(
+                    state: .stored(\.isLeftRightMarginMode),
+                    setEffect: .resetsLeftRightMarginsWhenReset
+                )
             case .legacyAlternateScreen:
                 ModePolicy(state: .screenSwitch(ScreenSwitch(
                     savesCursor: false,
@@ -1212,6 +1219,10 @@ public struct Terminal: Equatable, Sendable {
         /// Answering the enable is the only way a child that starts in an unfocused pane can
         /// learn it is unfocused, as foot does.
         case reportFocus
+        /// DECLRMM: resetting the mode puts the left and right margins back at the screen edges,
+        /// as in xterm and ghostty, so turning it on again never brings back earlier margins.
+        /// Setting it changes no margin.
+        case resetsLeftRightMarginsWhenReset
 
         /// Whether setting the mode puts a reply on the wire.
         ///
@@ -1219,7 +1230,7 @@ public struct Terminal: Equatable, Sendable {
         /// the reply, so no consumer has to name a specific mode to get that behavior.
         var emitsReply: Bool {
             switch self {
-            case .none, .homeCursor: false
+            case .none, .homeCursor, .resetsLeftRightMarginsWhenReset: false
             case .reportFocus: true
             }
         }
@@ -2387,14 +2398,17 @@ public struct Terminal: Equatable, Sendable {
     /// Maps a DECRQSS request body to its status string, or nil when DanTerm does not report it.
     ///
     /// The roster is stated rather than derived from "settings DanTerm models": whether a request
-    /// draws a valid reply is observable, so it is contract. DECSLRM and DECSACE are absent
-    /// because DanTerm models neither.
+    /// draws a valid reply is observable, so it is contract. DECSACE is absent because DanTerm
+    /// does not model it. DECSLRM answers whatever the state of DECLRMM, as xterm does, so a
+    /// reset mode reports the full width.
     private func decrqssStatus(for body: [UInt8]) -> String? {
         switch body {
         case Array("m".utf8):
             TerminalSettingReport.selectGraphicRendition(currentStyle)
         case Array("r".utf8):
             TerminalSettingReport.setTopAndBottomMargins(scrollingRectangle.rows)
+        case Array("s".utf8):
+            TerminalSettingReport.setLeftAndRightMargins(scrollingRectangle.columns)
         case Array(" q".utf8):
             TerminalSettingReport.setCursorStyle(
                 shape: modes.cursorShape,
@@ -2677,6 +2691,7 @@ public struct Terminal: Equatable, Sendable {
         // Row deletion and cursor movement are coherent only in one primary-screen
         // scroll region.
         guard isAlternateScreenActive == false,
+              scrollingRectangle.isFullWidth(columnCount: columnCount),
               scrollingRectangle.rows.contains(screen.cursor.row)
         else { return }
         var top = topOfStalePromptHeads(above: screen.cursor.row)
@@ -6991,19 +7006,24 @@ public struct Terminal: Equatable, Sendable {
             moveRelativeVerticalCursor(by: amount, column: screen.cursor.column)
         case 0x43, 0x61:
             guard let amount = movementAmount(sequence.parameters) else { return }
-            movePositionedCursor(row: screen.cursor.row, column: screen.cursor.column + amount)
+            moveCursorForward(by: amount)
         case 0x44, 0x6A:
             guard let amount = movementAmount(sequence.parameters) else { return }
-            movePositionedCursor(row: screen.cursor.row, column: screen.cursor.column - amount)
+            moveCursorBackward(by: amount)
         case 0x45:
             guard let amount = movementAmount(sequence.parameters) else { return }
-            moveRelativeVerticalCursor(by: amount, column: 0)
+            moveRelativeVerticalCursor(by: amount, column: screen.cursor.column)
+            carriageReturn()
         case 0x46:
             guard let amount = movementAmount(sequence.parameters) else { return }
-            moveRelativeVerticalCursor(by: -amount, column: 0)
+            moveRelativeVerticalCursor(by: -amount, column: screen.cursor.column)
+            carriageReturn()
         case 0x47, 0x60:
             guard let column = sequence.parameters.single(default: 1) else { return }
-            movePositionedCursor(row: screen.cursor.row, column: absolutePosition(column))
+            movePositionedCursor(
+                row: screen.cursor.row,
+                column: positioningOriginColumn + absolutePosition(column)
+            )
         case 0x64:
             guard let row = sequence.parameters.single(default: 1) else { return }
             movePositionedCursor(
@@ -7014,7 +7034,7 @@ public struct Terminal: Equatable, Sendable {
             guard let (row, column) = sequence.parameters.pair(defaults: (1, 1)) else { return }
             movePositionedCursor(
                 row: positioningOriginRow + absolutePosition(row),
-                column: absolutePosition(column)
+                column: positioningOriginColumn + absolutePosition(column)
             )
         case 0x49:
             guard let amount = movementAmount(sequence.parameters) else { return }
@@ -7058,8 +7078,15 @@ public struct Terminal: Equatable, Sendable {
             guard let selector = sequence.parameters.single(default: 0) else { return }
             clearTabStop(selector)
         case 0x73:
-            guard sequence.parameters.isNone else { return }
-            saveCursor()
+            // `CSI s` is DECSLRM while DECLRMM is set, and SCOSC otherwise. SCOSC takes no
+            // parameter, so with the mode reset a parameterized `CSI s` does nothing.
+            if modes.isLeftRightMarginMode {
+                guard let (left, right) = sequence.parameters.pair(defaults: (1, 0)) else { return }
+                setLeftRightMargins(left: left, right: right)
+            } else {
+                guard sequence.parameters.isNone else { return }
+                saveCursor()
+            }
         case 0x75:
             guard sequence.parameters.isNone else { return }
             restoreCursor()
@@ -7080,9 +7107,10 @@ public struct Terminal: Equatable, Sendable {
         case 5:
             appendReply(isDECPrivate ? "\u{1B}[?0n" : "\u{1B}[0n")
         case 6:
-            let row = modes.isOriginMode ? screen.cursor.row - positioningOriginRow + 1 : screen.cursor.row + 1
+            let row = screen.cursor.row - positioningOriginRow + 1
+            let column = screen.cursor.column - positioningOriginColumn + 1
             let prefix = isDECPrivate ? "?" : ""
-            appendReply("\u{1B}[\(prefix)\(row);\(screen.cursor.column + 1)R")
+            appendReply("\u{1B}[\(prefix)\(row);\(column)R")
         default:
             break
         }
@@ -7172,10 +7200,12 @@ public struct Terminal: Equatable, Sendable {
             case .none:
                 break
             case .homeCursor:
-                screen.cursor = CellPosition(row: positioningOriginRow, column: 0)
+                screen.cursor = CellPosition(row: positioningOriginRow, column: positioningOriginColumn)
                 shouldClearPendingMotion = true
             case .reportFocus:
                 if enabled { appendReply(Self.focusReport(isFocused)) }
+            case .resetsLeftRightMarginsWhenReset:
+                if enabled == false { scrollingRectangle.resetColumns(columnCount: columnCount) }
             }
         }
         if shouldClearPendingMotion {
@@ -7585,10 +7615,50 @@ public struct Terminal: Equatable, Sendable {
         positioningRowRange.lowerBound
     }
 
+    /// DECOM's column counterpart of `positioningRowRange`: origin mode addresses and confines
+    /// columns to the left and right margins, as xterm's `CursorSet` does.
+    private var positioningColumnRange: Range<Int> {
+        modes.isOriginMode ? scrollingRectangle.columns : 0..<columnCount
+    }
+
+    private var positioningOriginColumn: Int {
+        positioningColumnRange.lowerBound
+    }
+
     private mutating func movePositionedCursor(row: Int, column: Int) {
         let rowRange = positioningRowRange
+        let columnRange = positioningColumnRange
         screen.cursor.row = min(max(row, rowRange.lowerBound), rowRange.upperBound - 1)
-        screen.cursor.column = min(max(column, 0), columnCount - 1)
+        screen.cursor.column = min(max(column, columnRange.lowerBound), columnRange.upperBound - 1)
+        clearPendingMotionState()
+    }
+
+    /// CUF, which stops at the right margin unless the cursor already sits past it, as in
+    /// xterm's `CursorForward`.
+    private mutating func moveCursorForward(by amount: Int) {
+        let column = screen.cursor.column
+        let edge = scrollingRectangle.printRightEdge(from: column, columnCount: columnCount)
+        screen.cursor.column = min(column + amount, edge - 1)
+        clearPendingMotionState()
+    }
+
+    /// CUB and BS, which stop at the left margin unless the cursor already sits left of it, as in
+    /// xterm's `CursorBack`. There is no reverse wrap.
+    private mutating func moveCursorBackward(by amount: Int) {
+        let column = screen.cursor.column
+        let leftMargin = scrollingRectangle.columns.lowerBound
+        let stop = column < leftMargin ? 0 : leftMargin
+        screen.cursor.column = max(column - amount, stop)
+        clearPendingMotionState()
+    }
+
+    /// CR, and the carriage return that ends NEL, CNL, CPL, and an LNM line feed.
+    ///
+    /// It lands on the left margin, except that a cursor left of the margin with DECOM reset goes
+    /// to the first column, as in xterm's `CarriageReturn`.
+    private mutating func carriageReturn() {
+        let leftMargin = scrollingRectangle.columns.lowerBound
+        screen.cursor.column = modes.isOriginMode || screen.cursor.column >= leftMargin ? leftMargin : 0
         clearPendingMotionState()
     }
 
@@ -7613,7 +7683,17 @@ public struct Terminal: Equatable, Sendable {
                 .dropLast(amount - 1)
                 .last
         }
-        moveToTabStop(column: column ?? (forward ? columnCount - 1 : 0))
+        if forward {
+            moveToTabStop(column: min(column ?? tabRightLimit, tabRightLimit))
+        } else {
+            moveToTabStop(column: column ?? 0)
+        }
+    }
+
+    /// The column HT and CHT stop at when no tab stop lies before it: the right margin, as in
+    /// xterm's `TabToNextStop`, which applies it even to a cursor already past that margin.
+    private var tabRightLimit: Int {
+        scrollingRectangle.columns.upperBound - 1
     }
 
     /// Sets the column for HT, CHT and CBT, which spend pending motion state only by moving.
@@ -7651,7 +7731,7 @@ public struct Terminal: Equatable, Sendable {
         case 0x45:
             clearPendingMotionState()
             lineFeed()
-            screen.cursor.column = 0
+            carriageReturn()
         case 0x4D:
             clearPendingMotionState()
             reverseIndex()
@@ -7730,21 +7810,18 @@ public struct Terminal: Equatable, Sendable {
     private mutating func execute(_ control: UInt8) {
         switch control {
         case 0x08:
-            screen.cursor.column = max(0, screen.cursor.column - 1)
-            clearPendingMotionState()
+            moveCursorBackward(by: 1)
         case 0x09:
-            moveToTabStop(
-                column: tabStops[members: (screen.cursor.column + 1)...].first ?? columnCount - 1
-            )
+            let stop = tabStops[members: (screen.cursor.column + 1)...].first ?? tabRightLimit
+            moveToTabStop(column: min(stop, tabRightLimit))
         case 0x0A, 0x0B, 0x0C:
             clearPendingMotionState()
             lineFeed()
             if modes.isLineFeedNewLineMode {
-                screen.cursor.column = 0
+                carriageReturn()
             }
         case 0x0D:
-            screen.cursor.column = 0
-            clearPendingMotionState()
+            carriageReturn()
         case 0x0E:
             charsets.invokedSlot = .g1
         case 0x0F:
@@ -7798,11 +7875,21 @@ public struct Terminal: Equatable, Sendable {
     private mutating func restoreCursor() {
         modes.isOriginMode = screen.control.savedCursor.isOriginMode
         let rowRange = positioningRowRange
+        let columnRange = positioningColumnRange
         screen.cursor = CellPosition(
             row: min(max(screen.control.savedCursor.position.row, rowRange.lowerBound), rowRange.upperBound - 1),
-            column: min(max(screen.control.savedCursor.position.column, 0), columnCount - 1)
+            column: min(
+                max(screen.control.savedCursor.position.column, columnRange.lowerBound),
+                columnRange.upperBound - 1
+            )
         )
-        if screen.control.savedCursor.isPendingWrap == false || screen.cursor.column != columnCount - 1 {
+        // A pending wrap is meaningful only on the column a print wraps after.
+        let restoresPendingWrap = screen.control.savedCursor.isPendingWrap
+            && screen.cursor.column == scrollingRectangle.printRightEdge(
+                from: screen.cursor.column,
+                columnCount: columnCount
+            ) - 1
+        if restoresPendingWrap == false {
             movePositionOffWideTail(&screen.cursor, in: screen.rows)
         }
         currentStyle = screen.control.savedCursor.style
@@ -7811,8 +7898,7 @@ public struct Terminal: Equatable, Sendable {
         modes.isCursorBlinking = screen.control.savedCursor.isCursorBlinking
         charsets = screen.control.savedCursor.charsets
         clusterContext = nil
-        screen.isPendingWrap = screen.control.savedCursor.isPendingWrap
-            && screen.cursor.column == columnCount - 1
+        screen.isPendingWrap = restoresPendingWrap
     }
 
     private mutating func switchAlternateScreen(
@@ -8553,7 +8639,8 @@ public struct Terminal: Equatable, Sendable {
         // Cut at the right margin, then before the first cell an overwrite cannot simply replace:
         // a wide pair blanks its other half, which is `prepareDestination`'s job and not this
         // one's.
-        let available = min(runCount, columnCount - column)
+        let edge = scrollingRectangle.printRightEdge(from: column, columnCount: columnCount)
+        let available = min(runCount, edge - column)
         let count = readingRowCells(row) { cells -> Int in
             var count = 0
             while count < available {
@@ -8628,7 +8715,8 @@ public struct Terminal: Equatable, Sendable {
 
         // The right margin is the only cut: whole pairs that fit before it, and a pair the margin
         // leaves no room for declines the segment outright.
-        let count = min(runCount, (columnCount - column) / 2)
+        let edge = scrollingRectangle.printRightEdge(from: column, columnCount: columnCount)
+        let count = min(runCount, (edge - column) / 2)
         guard count > 0 else { return 0 }
         guard let baseIdentity = reserveContentIdentities(count: count) else { return 0 }
 
@@ -8715,7 +8803,8 @@ public struct Terminal: Equatable, Sendable {
 
         // The right margin is the only cut: whole repeats that fit before it, and a repeat the
         // cluster's width leaves no room for declines the segment outright.
-        let count = min(runCount, (columnCount - column) / cellWidth)
+        let edge = scrollingRectangle.printRightEdge(from: column, columnCount: columnCount)
+        let count = min(runCount, (edge - column) / cellWidth)
         guard count > 0 else { return 0 }
         guard let baseIdentity = reserveContentIdentities(count: count) else { return 0 }
 
@@ -8776,8 +8865,8 @@ public struct Terminal: Equatable, Sendable {
         )
         if cellWidth == 2 {
             advanceCursorPastWideCell(at: lastHead)
-        } else if column + count == columnCount {
-            screen.cursor.column = columnCount - 1
+        } else if column + count == edge {
+            screen.cursor.column = edge - 1
             screen.isPendingWrap = true
         } else {
             screen.cursor.column = column + count
@@ -8832,9 +8921,12 @@ public struct Terminal: Equatable, Sendable {
             retainedUTF8ByteCount: TerminalScalars.utf8ByteCount(of: lastScalar!),
             memoryMirrorsTarget: true
         )
-        if column + count == columnCount {
-            screen.rows[row].marginProvenance = .content
-            screen.cursor.column = columnCount - 1
+        let edge = scrollingRectangle.printRightEdge(from: column, columnCount: columnCount)
+        if column + count == edge {
+            if edge == columnCount {
+                screen.rows[row].marginProvenance = .content
+            }
+            screen.cursor.column = edge - 1
             screen.isPendingWrap = true
         } else {
             screen.cursor.column = column + count
@@ -9155,8 +9247,40 @@ public struct Terminal: Equatable, Sendable {
         let contentIdentity = screen.rows[target.row].cells[target.column].contentIdentity
         let replacementStyleId = backgroundEraseStyleId()
         var destination = target
+        let edge = scrollingRectangle.printRightEdge(from: target.column, columnCount: columnCount)
 
-        if target.column == columnCount - 1 {
+        if target.column == edge - 1, scrollingRectangle.isFullWidth(columnCount: columnCount) == false {
+            // The cluster no longer fits before the margin it reached. It moves to the next row,
+            // which marks nothing because the wrap is not from the screen edge
+            // (plan/2026-10-02-1848/I6).
+            clearCellAndPair(
+                row: target.row,
+                column: target.column,
+                replacementStyleId: replacementStyleId
+            )
+            if modes.isAutoWrapMode {
+                screen.cursor = target
+                advanceToNextRow()
+                screen.cursor.column = scrollingRectangle.columns.lowerBound
+                destination = screen.cursor
+            } else {
+                destination.column = edge - 2
+            }
+            invalidateInspection(
+                inViewportRows: destination.row..<(destination.row + 1),
+                affectsPreviousProjection: destination.column == 0
+            )
+            clearCellAndPair(
+                row: destination.row,
+                column: destination.column,
+                replacementStyleId: replacementStyleId
+            )
+            clearCellAndPair(
+                row: destination.row,
+                column: destination.column + 1,
+                replacementStyleId: replacementStyleId
+            )
+        } else if target.column == columnCount - 1 {
             if modes.isAutoWrapMode {
                 clearCellAndPair(
                     row: target.row,
@@ -9247,7 +9371,8 @@ public struct Terminal: Equatable, Sendable {
         screen.rows[target.row].cells[target.column].kind = .narrow
         screen.rows[target.row].cells[target.column + 1] = GridCell(styleId: replacementStyleId)
 
-        if screen.cursor.column == columnCount - 1 {
+        let edge = scrollingRectangle.printRightEdge(from: target.column, columnCount: columnCount)
+        if screen.cursor.column == edge - 1 {
             screen.isPendingWrap = false
         } else {
             screen.cursor.column -= 1
@@ -9285,11 +9410,7 @@ public struct Terminal: Equatable, Sendable {
             affectsPreviousProjection: screen.cursor.column <= 1
         )
         if modes.isInsertMode {
-            moveAndFillCells(
-                in: screen.cursor.column..<columnCount,
-                row: screen.cursor.row,
-                by: 1
-            )
+            shiftCellsAtCursor(by: 1)
         }
         prepareDestination(
             row: screen.cursor.row,
@@ -9315,7 +9436,21 @@ public struct Terminal: Equatable, Sendable {
             inViewportRows: screen.cursor.row..<(screen.cursor.row + 1),
             affectsPreviousProjection: screen.cursor.column <= 1
         )
-        if screen.cursor.column == columnCount - 1 {
+        let edge = scrollingRectangle.printRightEdge(
+            from: screen.cursor.column,
+            columnCount: columnCount
+        )
+        if screen.cursor.column == edge - 1, scrollingRectangle.isFullWidth(columnCount: columnCount) == false {
+            // A wrap that is not from the screen edge to the first column leaves the cell it
+            // could not fill alone and marks nothing, as xterm's `dotext` does
+            // (plan/2026-10-02-1848/I6).
+            if modes.isAutoWrapMode {
+                advanceToNextRow()
+                screen.cursor.column = scrollingRectangle.columns.lowerBound
+            } else {
+                screen.cursor.column = edge - 2
+            }
+        } else if screen.cursor.column == columnCount - 1 {
             if modes.isAutoWrapMode {
                 prepareDestination(
                     row: screen.cursor.row,
@@ -9348,11 +9483,7 @@ public struct Terminal: Equatable, Sendable {
         )
 
         if modes.isInsertMode {
-            moveAndFillCells(
-                in: screen.cursor.column..<columnCount,
-                row: screen.cursor.row,
-                by: 2
-            )
+            shiftCellsAtCursor(by: 2)
         }
 
         prepareDestination(
@@ -9370,8 +9501,9 @@ public struct Terminal: Equatable, Sendable {
     }
 
     private mutating func advanceCursorPastWideCell(at head: CellPosition) {
+        let edge = scrollingRectangle.printRightEdge(from: head.column, columnCount: columnCount)
         screen.cursor = CellPosition(row: head.row, column: head.column + 1)
-        if screen.cursor.column == columnCount - 1 {
+        if screen.cursor.column == edge - 1 {
             screen.isPendingWrap = true
         } else {
             screen.cursor.column += 1
@@ -9380,16 +9512,23 @@ public struct Terminal: Equatable, Sendable {
     }
 
     private mutating func softWrap() {
-        screen.rows[screen.cursor.row].isSoftWrapped = true
+        // The wrap mark says the text continues at the first column of the next row, which is
+        // true only when the wrap runs from the screen edge to the first column. Any other wrap
+        // still moves to the left margin of the next row, and marks nothing
+        // (plan/2026-10-02-1848/I6).
+        let marksWrap = scrollingRectangle.isFullWidth(columnCount: columnCount)
+        if marksWrap {
+            screen.rows[screen.cursor.row].isSoftWrapped = true
+        }
         let wrappedMark = screen.rows[screen.cursor.row].semanticPrompt
-        let advanced = advanceToNextRow(preservingWrapClaim: true)
-        screen.cursor.column = 0
+        let advanced = advanceToNextRow(preservingWrapClaim: marksWrap)
+        screen.cursor.column = scrollingRectangle.columns.lowerBound
         endSemanticContentAtEndOfLineIfArmed()
         // The new row is a non-head row of the wrapped line, so it takes the structural mark
         // the packer and the store give such a row -- not a mark derived from shell context,
         // which is what made a soft-wrapped `.output` line read differently once it
         // rematerialized. A declined advance stamps nothing: the cursor did not move.
-        if advanced {
+        if advanced, marksWrap {
             screen.rows[screen.cursor.row].semanticPrompt = Self.continuationMark(forLineHead: wrappedMark)
         }
         screen.isPendingWrap = false
@@ -9431,14 +9570,20 @@ public struct Terminal: Equatable, Sendable {
         // inline-viewport TUIs that pin a footer with `CSI 1;N r` and print below it.
         let advanced: Bool
         if screen.cursor.row == region.upperBound - 1 {
-            moveAndFillRows(
-                in: region,
-                by: -1,
-                pushesToScrollback: retainsRowsScrolledOffTop,
-                preservesTrailingWrap: preservingWrapClaim,
-                invalidatesInspection: false
-            )
-            advanced = true
+            // At the bottom margin, a cursor outside the left/right margins neither scrolls nor
+            // moves, as in xterm's `xtermIndex`.
+            if scrollingRectangle.columns.contains(screen.cursor.column) {
+                moveAndFillRectangle(
+                    rows: region,
+                    by: -1,
+                    pushesToScrollback: retainsRowsScrolledOffTop,
+                    preservesTrailingWrap: preservingWrapClaim,
+                    invalidatesInspection: false
+                )
+                advanced = true
+            } else {
+                advanced = false
+            }
         } else if screen.cursor.row < rowCount - 1 {
             screen.cursor.row += 1
             advanced = true
@@ -9473,16 +9618,33 @@ public struct Terminal: Equatable, Sendable {
         // `bottom > top`; only libvterm resets to full screen and homes, and its own
         // suite asserts nothing for this case. See the finding-7 entry in
         // plans/impl/2026-08-05-0954-terminal-engine-improvement-findings.md.
-        guard bottom > top else { return }
+        guard bottom > top,
+              scrollingRectangle.setRows((top - 1)..<bottom, rowCount: rowCount)
+        else { return }
+        moveCursor(row: positioningOriginRow, column: positioningOriginColumn)
+    }
 
-        scrollingRectangle.rows = (top - 1)..<bottom
-        moveCursor(row: positioningOriginRow, column: 0)
+    /// DECSLRM, reached only while DECLRMM is set.
+    ///
+    /// The parse mirrors DECSTBM's: a left of 0 means the first column, a right of 0 or past the
+    /// screen means the last, and a pair whose left is not less than its right does nothing at
+    /// all -- neither the margins nor the cursor move, as in xterm and ghostty. A valid pair homes
+    /// the cursor to the origin DECOM selects.
+    private mutating func setLeftRightMargins(left leftParameter: UInt16, right rightParameter: UInt16) {
+        let left = max(Int(leftParameter), 1)
+        let right = rightParameter == 0
+            ? columnCount
+            : min(Int(rightParameter), columnCount)
+        guard right > left,
+              scrollingRectangle.setColumns((left - 1)..<right, columnCount: columnCount)
+        else { return }
+        moveCursor(row: positioningOriginRow, column: positioningOriginColumn)
     }
 
     private mutating func scrollUp(amount: Int) {
         clearPendingMotionState()
-        moveAndFillRows(
-            in: scrollingRectangle.rows,
+        moveAndFillRectangle(
+            rows: scrollingRectangle.rows,
             by: -amount,
             pushesToScrollback: retainsRowsScrolledOffTop
         )
@@ -9490,30 +9652,31 @@ public struct Terminal: Equatable, Sendable {
 
     private mutating func scrollDown(amount: Int) {
         clearPendingMotionState()
-        moveAndFillRows(in: scrollingRectangle.rows, by: amount, pushesToScrollback: false)
+        moveAndFillRectangle(rows: scrollingRectangle.rows, by: amount, pushesToScrollback: false)
     }
 
     // ICH and DCH act on the cursor's row wherever it sits: as in xterm and ghostty, only the
     // left and right margins limit them, and the top and bottom margins do not.
     private mutating func insertCharacters(amount: Int) {
         clearPendingMotionState()
-        let columns = scrollingRectangle.columns
-        guard columns.contains(screen.cursor.column) else { return }
-        moveAndFillCells(
-            in: screen.cursor.column..<columns.upperBound,
-            row: screen.cursor.row,
-            by: amount
-        )
+        shiftCellsAtCursor(by: amount)
     }
 
     private mutating func deleteCharacters(amount: Int) {
         clearPendingMotionState()
+        shiftCellsAtCursor(by: -amount)
+    }
+
+    /// The shift ICH, DCH, and insert-mode printing share: the cells from the cursor through the
+    /// right margin, on the cursor's row, and nothing when the cursor is outside the left/right
+    /// margins, as in xterm's `InsertChar` and `DeleteChar`.
+    private mutating func shiftCellsAtCursor(by delta: Int) {
         let columns = scrollingRectangle.columns
         guard columns.contains(screen.cursor.column) else { return }
         moveAndFillCells(
             in: screen.cursor.column..<columns.upperBound,
             row: screen.cursor.row,
-            by: -amount
+            by: delta
         )
     }
 
@@ -9522,8 +9685,8 @@ public struct Terminal: Equatable, Sendable {
         clearPendingMotionState()
         let rectangle = scrollingRectangle
         guard rectangle.contains(row: screen.cursor.row, column: screen.cursor.column) else { return }
-        moveAndFillRows(
-            in: screen.cursor.row..<rectangle.rows.upperBound,
+        moveAndFillRectangle(
+            rows: screen.cursor.row..<rectangle.rows.upperBound,
             by: amount,
             pushesToScrollback: false
         )
@@ -9534,8 +9697,8 @@ public struct Terminal: Equatable, Sendable {
         clearPendingMotionState()
         let rectangle = scrollingRectangle
         guard rectangle.contains(row: screen.cursor.row, column: screen.cursor.column) else { return }
-        moveAndFillRows(
-            in: screen.cursor.row..<rectangle.rows.upperBound,
+        moveAndFillRectangle(
+            rows: screen.cursor.row..<rectangle.rows.upperBound,
             by: -amount,
             pushesToScrollback: false
         )
@@ -9545,7 +9708,11 @@ public struct Terminal: Equatable, Sendable {
     private mutating func reverseIndex() {
         let region = scrollingRectangle.rows
         if screen.cursor.row == region.lowerBound {
-            moveAndFillRows(in: region, by: 1, pushesToScrollback: false)
+            // At the top margin, a cursor outside the left/right margins neither scrolls nor
+            // moves, as in xterm's `RevIndex`.
+            if scrollingRectangle.columns.contains(screen.cursor.column) {
+                moveAndFillRectangle(rows: region, by: 1, pushesToScrollback: false)
+            }
         } else {
             screen.cursor.row = max(0, screen.cursor.row - 1)
         }
@@ -9662,6 +9829,101 @@ public struct Terminal: Equatable, Sendable {
         }
     }
 
+    /// Scrolls `rows` inside the scrolling rectangle's columns: the one entry point for every
+    /// scroll and line edit the margins limit.
+    ///
+    /// A full-width rectangle keeps the whole-row move, with its shift damage and its history
+    /// rule. A narrower one moves only the cells between the margins, which is a different
+    /// operation rather than a clipped copy of the first: the rows stay where they are, so their
+    /// wrap marks stay too, nothing reaches history, and every touched row is replanned.
+    private mutating func moveAndFillRectangle(
+        rows range: Range<Int>,
+        by delta: Int,
+        pushesToScrollback: Bool,
+        preservesTrailingWrap: Bool = false,
+        invalidatesInspection: Bool = true
+    ) {
+        let columns = scrollingRectangle.columns
+        if scrollingRectangle.isFullWidth(columnCount: columnCount) {
+            moveAndFillRows(
+                in: range,
+                by: delta,
+                pushesToScrollback: pushesToScrollback,
+                preservesTrailingWrap: preservesTrailingWrap,
+                invalidatesInspection: invalidatesInspection
+            )
+        } else {
+            moveAndFillColumnStrip(rows: range, columns: columns, by: delta)
+        }
+    }
+
+    /// Moves the cells of `columns` up or down across `rows`, and blanks the strip it vacates.
+    ///
+    /// Every cell keeps its scalars, cluster included, its style, and its hyperlink: a cell that
+    /// changes row carries its cluster through `place`, because a spilled cell indexes its own
+    /// row's arena. A wide pair cut by either edge is blanked whole first, so no half pair is
+    /// moved or left behind; outside the strip, those cut halves are the only cells that change.
+    ///
+    /// Damage is every touched row rather than a shift, because a retained planner row is a
+    /// whole row and cannot express a rectangle move (plan/2026-10-02-1848/AR1).
+    private mutating func moveAndFillColumnStrip(rows range: Range<Int>, columns: Range<Int>, by delta: Int) {
+        guard range.isEmpty == false, delta != 0 else { return }
+        let amount = min(abs(delta), range.count)
+        invalidateInspection(
+            inViewportRows: range,
+            affectsPreviousProjection: columns.lowerBound == 0
+        )
+        let styleId = backgroundEraseStyleId()
+        for row in range {
+            cutWidePairs(straddling: columns, in: row, replacementStyleId: styleId)
+        }
+        let blank = GridCell(styleId: styleId)
+        Self.moveInPlace(range, by: delta, amount: amount) { destination, source in
+            if let source {
+                let sourceRow = screen.rows[source]
+                for column in columns {
+                    let cell = sourceRow.cells[column]
+                    if cell.word.isSpilled {
+                        screen.rows[destination].place(
+                            cell,
+                            scalars: sourceRow.copiedScalars(of: cell),
+                            at: column
+                        )
+                    } else {
+                        screen.rows[destination].cells[column] = cell
+                    }
+                }
+            } else {
+                withRowCells(destination) { cells in
+                    for column in columns { cells[column] = blank }
+                }
+            }
+        }
+    }
+
+    /// Blanks both halves of any wide pair that straddles an edge of `columns` in `row`.
+    ///
+    /// A shift inside `columns` would otherwise split the pair, or pair a moved head with a tail
+    /// it does not own. Blanking the half outside the area is the one change outside it that a
+    /// cut needs, as in xterm's `CopyCells`.
+    private mutating func cutWidePairs(
+        straddling columns: Range<Int>,
+        in row: Int,
+        replacementStyleId: StyleId
+    ) {
+        let blank = GridCell(styleId: replacementStyleId)
+        withRowCells(row) { cells in
+            if columns.lowerBound > 0, cells[columns.lowerBound].kind == .wideTail {
+                cells[columns.lowerBound - 1] = blank
+                cells[columns.lowerBound] = blank
+            }
+            if columns.upperBound < cells.count, cells[columns.upperBound - 1].kind == .wideHead {
+                cells[columns.upperBound - 1] = blank
+                cells[columns.upperBound] = blank
+            }
+        }
+    }
+
     private mutating func moveAndFillRows(
         in range: Range<Int>,
         by delta: Int,
@@ -9760,6 +10022,7 @@ public struct Terminal: Equatable, Sendable {
         )
         let amount = min(abs(delta), range.count)
         let styleId = backgroundEraseStyleId()
+        cutWidePairs(straddling: range, in: row, replacementStyleId: styleId)
 
         let blank = GridCell(styleId: styleId)
         withRowCells(row) { cells in

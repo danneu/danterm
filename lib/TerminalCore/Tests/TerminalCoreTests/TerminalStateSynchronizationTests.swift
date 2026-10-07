@@ -360,6 +360,56 @@ struct TerminalStateSynchronizationTests {
         expectObservableState(resumed, equals: source, phase: "reclaimed prompt")
     }
 
+    @Test("state bytes preserve DECLRMM, the margins, origin mode, a pending wrap, and the saved cursor")
+    func reconstructsLeftRightMargins() throws {
+        // Intent: pin plan/2026-10-02-1848/I10: the replica holds the same mode 69 state and
+        //   margins, and later output takes the same path in both terminals.
+        // Why it exists: the margins must take effect after the grid paint, and a pending wrap
+        //   at the right margin latches only while they are in force.
+        // Scenario: an editor saves its cursor under DECOM, then prints through the right
+        //   margin of a narrowed rectangle, and the pane reconnects before the next glyph.
+        var source = try #require(Terminal(columns: 8, rows: 5))
+        source.feed(Array("\u{1B}[?69h\u{1B}[2;4r\u{1B}[3;6s\u{1B}[?6h\u{1B}[2;2H\u{1B}7".utf8))
+        source.feed(Array("\u{1B}[1;3Hab".utf8))
+        #expect(source.geometry.cursor == TerminalCursor(row: 1, column: 5, isPendingWrap: true))
+
+        var replica = try replicate(source)
+        expectObservableState(replica, equals: source, phase: "margins")
+        expectSameMarginState(replica, source)
+
+        for (phase, bytes) in [
+            ("wrap at the right margin", "c"),
+            ("restore under DECOM", "\u{1B}8"),
+            ("print after restore", "xyz"),
+            ("reset the mode", "\u{1B}[?69l\u{1B}[?6lq"),
+        ] {
+            source.feed(Array(bytes.utf8))
+            replica.feed(Array(bytes.utf8))
+            expectObservableState(replica, equals: source, phase: phase)
+            expectSameMarginState(replica, source)
+        }
+    }
+
+    @Test("a saved cursor outside narrowed margins replays unclamped")
+    func savedCursorOutsideMarginsReplaysUnclamped() throws {
+        // Intent: a saved cursor that lies outside the margins because it was saved before they
+        //   narrowed comes back from the replica where it comes back from the source.
+        // Why it exists: replaying it after the margins, or under their DECOM addressing, would
+        //   clamp it to the right margin (plan/2026-10-02-1848/PO6).
+        // Scenario: a shell saves its cursor near the right edge, then a program narrows the
+        //   margins, and the pane reconnects before the program resets them.
+        var source = try #require(Terminal(columns: 8, rows: 3))
+        source.feed(Array("\u{1B}[2;7H\u{1B}7\u{1B}[?69h\u{1B}[2;4s".utf8))
+        var replica = try replicate(source)
+        expectSameMarginState(replica, source)
+
+        let restore = Array("\u{1B}[?69l\u{1B}8".utf8)
+        source.feed(restore)
+        replica.feed(restore)
+        #expect(source.geometry.cursor == TerminalCursor(row: 1, column: 6, isPendingWrap: false))
+        expectObservableState(replica, equals: source, phase: "restored outside the margins")
+    }
+
     @Test("state bytes preserve pending autowrap")
     func reconstructsPendingAutowrap() throws {
         // Intent: retain the cursor boundary after printing exactly through the right margin.
@@ -822,6 +872,32 @@ struct TerminalStateSynchronizationTests {
                 )
             }
         }
+    }
+
+    private func replicate(_ source: Terminal) throws -> Terminal {
+        let synchronization = source.stateSynchronization
+        var replica = try #require(Terminal(
+            columns: synchronization.columns,
+            rows: synchronization.rows
+        ))
+        replica.feed(synchronization.bytes)
+        return replica
+    }
+
+    /// Compares what `expectObservableState` cannot see: DECLRMM, DECOM, and both margin pairs,
+    /// read through the terminals' own reports on copies.
+    private func expectSameMarginState(
+        _ actual: Terminal,
+        _ expected: Terminal,
+        sourceLocation: SourceLocation = #_sourceLocation
+    ) {
+        func reports(_ terminal: Terminal) -> [UInt8] {
+            var probe = terminal
+            _ = probe.drainReplyBytes()
+            probe.feed(Array("\u{1B}[?69$p\u{1B}[?6$p\u{1B}P$qs\u{1B}\\\u{1B}P$qr\u{1B}\\".utf8))
+            return probe.drainReplyBytes()
+        }
+        #expect(reports(actual) == reports(expected), sourceLocation: sourceLocation)
     }
 
     private func expectRoundTrip(of source: Terminal, phase: String) throws {

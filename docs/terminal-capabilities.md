@@ -239,18 +239,19 @@ under "Protocols" above. The denied list is explicit, including DA2, DECRQCRA,
 clipboard reads, Kitty OSC 99, 8-bit replies, and audible or visual bell
 effects.
 
-DECRQSS answers `DCS $ q <setting> ST` for exactly these four settings, and for
+DECRQSS answers `DCS $ q <setting> ST` for exactly these five settings, and for
 no other request:
 
 | request | setting | status string |
 |---|---|---|
 | `m` | SGR | the complete rendition, always led by `0` |
 | `r` | DECSTBM | the active scroll region as one-based inclusive rows |
+| `s` | DECSLRM | the left/right margins as one-based inclusive columns, whatever the state of DECLRMM (mode 69); a reset mode reports the full width, as xterm does |
 | ` q` | DECSCUSR | the cursor shape and blink as one parameter |
 | `"q` | DECSCA | whether the pen arms protection |
 
 A reported setting replies `DCS 1 $ r <status> ST`; every other request --
-including DECSLRM and DECSACE, which DanTerm does not model, and any `$ q`
+including DECSACE, which DanTerm does not model, and any `$ q`
 header carrying a parameter -- replies `DCS 0 $ r ST`. The invalid reply never
 echoes the request, so an attacker-supplied query cannot be reflected into the
 stream (CVE-2008-2383). Prefixing a status string with CSI is the sequence that

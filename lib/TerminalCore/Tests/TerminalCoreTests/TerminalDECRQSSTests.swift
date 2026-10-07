@@ -9,7 +9,7 @@ import Testing
 
 /// Pins DanTerm's DECRQSS contract and the routed-DCS collection the reply depends on.
 struct TerminalDECRQSSTests {
-    private static let reportedSettings = ["m", "r", " q", "\"q"]
+    private static let reportedSettings = ["m", "r", "s", " q", "\"q"]
 
     @Test(
         "each reported setting round-trips through its status string",
@@ -44,7 +44,7 @@ struct TerminalDECRQSSTests {
 
     @Test(
         "settings DanTerm does not model draw the invalid reply",
-        arguments: ["s", "*x", "|", "$}", "", "q", "M"]
+        arguments: ["*x", "|", "$}", "", "q", "M"]
     )
     func unmodelledSettingsAreInvalid(request: String) throws {
         var terminal = try #require(Terminal(columns: 8, rows: 4))
