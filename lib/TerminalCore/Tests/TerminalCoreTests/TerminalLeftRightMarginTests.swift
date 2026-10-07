@@ -379,6 +379,31 @@ struct TerminalLeftRightMarginTests {
         #expect(terminal.geometry.cursor == TerminalCursor(row: 0, column: 3, isPendingWrap: false))
     }
 
+    @Test("DECRC under origin mode clamps only to the margins' far edges, as xterm's CursorSet does")
+    func restoreUnderOriginModeClampsToTheFarEdges() throws {
+        // xterm's `CursorRestoreFlags` hands `CursorSet` the slot's absolute position, which
+        // clamps it to column and row 0 below and to the right and bottom margins above.
+        let cases: [(String, TerminalCursor)] = [
+            (
+                "\u{1B}[?6h\u{1B}7\u{1B}[?69h\u{1B}[3;6s\u{1B}8",
+                TerminalCursor(row: 0, column: 0, isPendingWrap: false)
+            ),
+            (
+                "\u{1B}[?6h\u{1B}7\u{1B}[2;3r\u{1B}8",
+                TerminalCursor(row: 0, column: 0, isPendingWrap: false)
+            ),
+            (
+                "\u{1B}[?6h\u{1B}[4;8H\u{1B}7\u{1B}[1;2r\u{1B}[?69h\u{1B}[3;6s\u{1B}8",
+                TerminalCursor(row: 1, column: 5, isPendingWrap: false)
+            ),
+        ]
+        for (sequence, expected) in cases {
+            var terminal = try #require(Terminal(columns: 8, rows: 4))
+            terminal.feed(Array(sequence.utf8))
+            #expect(terminal.geometry.cursor == expected, "\(sequence.debugDescription)")
+        }
+    }
+
     // MARK: - Cell content across a move
 
     @Test("a rectangle scroll keeps clusters and blanks both halves of each cut wide pair")

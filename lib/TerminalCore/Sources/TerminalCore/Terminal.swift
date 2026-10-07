@@ -7884,14 +7884,13 @@ public struct Terminal: Equatable, Sendable {
 
     private mutating func restoreCursor() {
         modes.isOriginMode = screen.control.savedCursor.isOriginMode
-        let rowRange = positioningRowRange
-        let columnRange = positioningColumnRange
+        // Under DECOM only the margins' far edges clamp the slot; a slot above or left of the
+        // margins keeps its place. xterm's `CursorRestoreFlags` subtracts the margin origin that
+        // `CursorSet` adds back, so `CursorSet` clamps the absolute position to 0 below and to
+        // the bottom and right margins above.
         screen.cursor = CellPosition(
-            row: min(max(screen.control.savedCursor.position.row, rowRange.lowerBound), rowRange.upperBound - 1),
-            column: min(
-                max(screen.control.savedCursor.position.column, columnRange.lowerBound),
-                columnRange.upperBound - 1
-            )
+            row: min(max(screen.control.savedCursor.position.row, 0), positioningRowRange.upperBound - 1),
+            column: min(max(screen.control.savedCursor.position.column, 0), positioningColumnRange.upperBound - 1)
         )
         // A pending wrap is meaningful only on the column a print wraps after.
         let restoresPendingWrap = screen.control.savedCursor.isPendingWrap
