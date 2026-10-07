@@ -987,6 +987,25 @@ struct TerminalStateSynchronizationTests {
         expectObservableState(replica, equals: source, phase: "printed")
     }
 
+    @Test("state sync keeps the cell geometry after a wide glyph prints over a wide-wrap spacer")
+    func synchronizationAfterAWideGlyphOverAWideWrapSpacer() throws {
+        // Intent: a wide glyph printed over the spacer head of a row that wrapped before a wide
+        //   character leaves the same cells on the replica as on the source.
+        // Why it exists: the replica's cell geometry differed while the screen text matched
+        //   (plan/2026-10-02-1848, entry 18, was FU6). The cursor ends on the spacer's row, so
+        //   its row state, sent last, dropped the wide-wrap provenance; the `wrap=wide` value
+        //   from entry 17 fixed it. It predates the plan.
+        var source = try #require(Terminal(columns: 6, rows: 3))
+        source.feed(Array("\u{1B}[?1049h\u{1B}7ab\u{1B}7ab\u{1B}[4Gab界\u{1B}8界".utf8))
+        var replica = try replicate(source)
+        expectObservableState(replica, equals: source, phase: "synchronized")
+
+        let print = Array("X\r\n\r\n\r\n".utf8)
+        source.feed(print)
+        replica.feed(print)
+        expectObservableState(replica, equals: source, phase: "printed")
+    }
+
     @Test("a primary height shrink that pushes a cursor's row into history clears its pending wrap", arguments: [
         ("\u{1B}[3;1Hghijk\u{1B}[5;1Hx\u{1B}[1;1Habcdef", ""),
         ("abcdef\u{1B}7\u{1B}[5;1Hx", "\u{1B}8"),

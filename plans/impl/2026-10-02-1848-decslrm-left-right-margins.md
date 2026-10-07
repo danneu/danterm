@@ -251,7 +251,7 @@ replanning, which is less than what nvim's full repaint costs today.
 - [x] 15. fix(terminal): a resize that parks the cursor on row 0 because its row left clears its pending wrap
 - [x] 16. fix(terminal): state sync keeps the wrap claim of a soft-wrapped row that stops short of the margin
 - [x] 17. fix(terminal): state sync keeps a spacer head that ends a soft-wrapped row before a wide character
-- [ ] 18. fix(terminal): state sync keeps the cell geometry after a wide glyph prints over a wide-wrap spacer
+- [x] 18. test(terminal): pin that state sync keeps the cell geometry after a wide glyph prints over a wide-wrap spacer
 - [ ] 19. fix(terminal): a resize never stores a wide tail or spacer head without its wide head
 - [ ] 20. docs(terminal): document the private OSC 133;S state-sync keys
 - [ ] 21. test(terminal): run PO7, the nvim left-split acceptance check, in a launch slot
@@ -474,6 +474,12 @@ replanning, which is less than what nvim's full repaint costs today.
   and provenance: `wide` and `hard-wide` join the four old values. A hard
   row keeps `.wideWrap` only until something reclaims its wrap, but the
   key is total, so no pair can be lost.
+- Commit 18 is test-only, so it is retitled from `fix` to `test`. FU6 had
+  FU8's cause: its probe leaves the cursor on the row whose margin holds the
+  wide-wrap spacer, and the cursor row's state, sent last, dropped the
+  `.wideWrap` provenance. Commit 17's `wrap=wide` fixed it. The new test
+  fails when that value is mapped back to `soft` and passes at HEAD
+  (probed).
 
 ### Review findings
 
