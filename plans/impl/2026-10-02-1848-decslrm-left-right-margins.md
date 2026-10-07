@@ -249,7 +249,7 @@ replanning, which is less than what nvim's full repaint costs today.
 - [x] 13. fix(terminal): a primary height shrink that pushes the cursor's row into scrollback clears its pending wrap
 - [x] 14. fix(terminal): the pending wrap belongs to the terminal and survives a screen switch, as in xterm
 - [x] 15. fix(terminal): a resize that parks the cursor on row 0 because its row left clears its pending wrap
-- [ ] 16. fix(terminal): narrowing the primary below the cursor's column keeps state sync's soft-wrap invariant
+- [x] 16. fix(terminal): state sync keeps the wrap claim of a soft-wrapped row that stops short of the margin
 - [ ] 17. perf(terminal): run the deferred PO8 benchmark for entries 2-11 against e381391b and record the verdicts. Measure 8a538a4a, 93894c07, and the final HEAD after entry 11, each against e381391b.
 
 ## Implementation notes
@@ -430,6 +430,31 @@ replanning, which is less than what nvim's full repaint costs today.
   `abcd` in place of the review's `abあc`: with the wide character the
   round trip also diverges in a history row, which is FU8 and also fails at
   HEAD before this commit.
+- Commit 16: the source state of both entry 16 repros is right, so the
+  terminal does not change. The refold keeps a parked cursor's distance from
+  its line head as folded blanks (the audit's REFLOW-1, pinned by
+  `TerminalResizeTests.trailingPaddingAnchorKeepsItsDistance`). So the first
+  repro ends the distance at the new margin, a pending wrap on row 0, and the
+  second opens a row for the cursor under a soft-wrapped row of padding. That
+  claim is right: the cursor row continues the line, and widening absorbs
+  it. xterm does not reflow, and ghostty clamps such a cursor into the last
+  column (`references/ghostty/src/terminal/PageList.zig#reflowRow`), which
+  loses the distance. Both repros already round-tripped after commit 14.
+- Commit 16: the fault was in the state-sync writer, as the review of
+  dcb43e34 found (cases 32, 612, and 662 below). Commit 14 reached the row
+  after a short soft-wrapped row with CR LF, but an LF at the bottom margin
+  severs the claim of the row it leaves. A row that opens with padding after
+  an autowrap printed nothing, so its row state landed on the row before and
+  the row was lost. And a row whose wide head the row before had deferred
+  never counted as latched. The writer now reaches every next row of a
+  soft-wrapped row by a print: a row that stops short of the margin latches
+  the wrap with CHA and the `pending-wrap` key, and a row that opens without
+  a print gets a blank placeholder that ECH hands back. So all three review
+  cases and both entry 16 repros round-trip. Entry 16's subject now names
+  this writer fix in place of the soft-wrap invariant.
+- Commit 16: the review's "cursor row loses a spacer" probe (3x4, `ああ`,
+  `CSI H`) shows FU8's symptom: a spacer head on the cursor's row arrives as
+  padding. It is merged into FU8.
 
 ### Review findings
 
@@ -628,6 +653,22 @@ Review of 21c6a691 (entry 13):
     with that cell on the primary", which is false in the parked case.
     Commit 14 deleted that function and its comment.
 
+Review of dcb43e34 and 64869980 (entries 14-15):
+
+- The `pending-wrap` key and its gate are sound, including under DECSLRM,
+  at the edge, and for a parked cursor.
+- The xterm switch rules are confirmed.
+- `withPrimaryScreenInstalled` does not leak the flag.
+- Entry 15 closes the 21c6a691 findings.
+- The CR LF fallback from entry 14 turned three earlier crashes ("must reach
+  its margin") into silent state-sync divergences. Entry 16 fixes them.
+  - Live row, 6x6: `CSI ?69l`, resize to 2x6, `CSI 6;1 H` `z` `ああ`, then
+    sync. The source row `Ww~` arrived as `Ww|`.
+  - Refolded history rows (case 32), 5x6: `CSI 1;3 H`, `CSI 6;1 H` `z`,
+    resize to 7x7, `CSI 3;1 H` `abcdeあ`, resize to 4x2, `CSI K`, then sync.
+    A blank soft-wrapped history row arrived hard-wrapped.
+  - Case 612 differed in retained row count.
+
 ## Follow Up
 
 - [ ] FU1. Run PO7, the manual acceptance check: in a launched slot, compare a
@@ -644,7 +685,17 @@ Review of 21c6a691 (entry 13):
   `CSI 1;1 H`, `abcdef`, resize to 3x3, then sync. The source's history row
   "ab" ends in a spacer head before あ, but the replica's ends in padding,
   so geometry, row structure, and that cell differ. Seen at dcb43e34,
-  before commit 15.
+  before commit 15. The review of dcb43e34 found the same symptom on a live
+  row: 3x4, `ああ`, `CSI H`, then sync. The replica turns row 0's spacer
+  cell into padding. That predates the plan. Both probes leave the cursor on
+  the row that ends in the spacer head.
+- [ ] FU9. A resize trips a debug assertion: 8x4, `CSI 3;1 H` `abcdeあ`
+  twice, `あ`, resize to 3x1, resize to 3x6, `CSI 5;1 H`, resize to 7x1. It
+  fails in `LogicalLineStore.swift` with "a stored wide tail or spacer head
+  requires an earlier wide head". The parent of dcb43e34 is not checked.
+- [ ] FU10. Document the private `OSC 133;S` row-state keys (`wrap=`,
+  `mark=`, and `pending-wrap=`) in `docs/terminal-capabilities.md` or the
+  engine design doc. None of them are documented today.
 
 ## Out of scope findings
 
@@ -654,3 +705,9 @@ Review of 21c6a691 (entry 13):
   column. That is defensible: otherwise xterm wraps from a cell that never
   reached the margin. This is a known difference. Revisit it only if a
   program depends on it.
+- xterm's 1049 exit restores the slot's wrap unconditionally
+  (`references/xterm/cursor.c#CursorRestoreFlags`, `do_wrap = sc->wrap_flag`).
+  DanTerm still gates it at the print right edge. That is a known
+  difference.
+- Any program can send the `133;S` keys and rewrite row state. That is not
+  new. It is noted here in case the threat model changes.

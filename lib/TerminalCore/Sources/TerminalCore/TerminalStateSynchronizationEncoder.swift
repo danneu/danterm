@@ -678,12 +678,25 @@ struct TerminalStateSynchronizationEncoder {
             let startByteCount = bytes.count
             var measuredBytes = 0
             var firstColumn = 0
+            // The replica's cursor sits latched at the last column of the row before, so only
+            // a print reaches this row and keeps that row's wrap claim. A cursor move would
+            // drop the wrap, and an LF at the bottom margin severs the claim.
+            var wrapsOnFirstPrint = false
             for rowIndex in rows.indices {
                 let sourceRow = rows[rowIndex].source
                 let row = rows[rowIndex].projected.withGatedContinuation
                 var column = firstColumn
+                // A wide head the row before deferred into this one ends at column 1, so it
+                // latched at the margin only on a two-column screen.
+                var latchedAtMargin = firstColumn > 0 && firstColumn == encoder.columnCount
                 firstColumn = 0
-                var cursorReachedMargin = false
+                if wrapsOnFirstPrint, row.cell(at: 0).kind != .narrow, row.cell(at: 0).kind != .wideHead {
+                    // The row opens without a print, so a blank placeholder takes the wrap,
+                    // and the erase hands its cell back to the row's own paint.
+                    setStyle(TerminalStyle(), encoder: encoder)
+                    append(" \u{8}\u{1B}[X")
+                }
+                wrapsOnFirstPrint = false
                 var deferredWideHead: (cell: Terminal.GridCell, row: Terminal.GridRow)?
                 while column < encoder.columnCount {
                     let cell = row.cell(at: column)
@@ -704,14 +717,14 @@ struct TerminalStateSynchronizationEncoder {
                         }
                         if end < encoder.columnCount {
                             append("\u{1B}[\(count)C")
-                            cursorReachedMargin = end == encoder.columnCount - 1
                         }
+                        latchedAtMargin = false
                         column = end
                     case .narrow, .wideHead:
                         setStyle(encoder.style(for: cell.styleId), encoder: encoder)
                         setHyperlink(cell.hyperlinkId.flatMap { encoder.hyperlinkTargets[$0] })
                         append(Array(String(describing: row.scalars(of: cell)).utf8))
-                        cursorReachedMargin = column + (cell.kind == .wideHead ? 1 : 0)
+                        latchedAtMargin = column + (cell.kind == .wideHead ? 1 : 0)
                             == encoder.columnCount - 1
                         column += cell.kind == .wideHead ? 2 : 1
                     case .wideTail:
@@ -728,12 +741,18 @@ struct TerminalStateSynchronizationEncoder {
                         column += 1
                     }
                 }
-                // The row state below carries the wrap claim itself, so the paint needs the
-                // replica's own autowrap only to reach the next row. A soft-wrapped row whose
-                // painted cells stop short of the margin -- a pending wrap that crossed a screen
-                // switch can wrap from a blank cell -- reaches it with CR LF instead.
-                let wrapsIntoNextRow = row.isSoftWrapped
-                    && (row.cell(at: encoder.columnCount - 1).kind == .spacerHead || cursorReachedMargin)
+                // A soft-wrapped row reaches the next row by the replica's own autowrap. A row
+                // whose painted cells stop short of the margin -- padding the refold folded for
+                // the cursor, or a wrap from a blank cell that crossed a screen switch -- latches
+                // the wrap with the state key. The row state below carries the claim itself.
+                let continuesIntoNextRow = rowIndex + 1 < rows.count && row.isSoftWrapped
+                if continuesIntoNextRow, deferredWideHead == nil {
+                    if latchedAtMargin == false {
+                        append("\u{1B}[\(encoder.columnCount)G")
+                        append(encoder.pendingWrapSequence)
+                    }
+                    wrapsOnFirstPrint = true
+                }
                 appendRowState(sourceRow)
                 if let deferredWideHead {
                     let next = deferredWideHead.cell
@@ -742,7 +761,7 @@ struct TerminalStateSynchronizationEncoder {
                     append(Array(String(describing: deferredWideHead.row.scalars(of: next)).utf8))
                 }
                 setHyperlink(nil)
-                if rowIndex + 1 < rows.count, wrapsIntoNextRow == false {
+                if rowIndex + 1 < rows.count, continuesIntoNextRow == false {
                     setStyle(TerminalStyle(), encoder: encoder)
                     append("\r\n")
                 }

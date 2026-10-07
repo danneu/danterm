@@ -854,6 +854,106 @@ struct TerminalStateSynchronizationTests {
         expectObservableState(replica, equals: source, phase: "printed")
     }
 
+    @Test("narrowing the primary below the cursor's column keeps its distance, and state sync carries it", arguments: [
+        // An empty line whose cursor distance ends exactly at the new margin: a pending wrap.
+        (6, 3, "\u{1B}[1;3H", 2, 3, TerminalCursor(row: 0, column: 1, isPendingWrap: true), [false, false, false]),
+        // A cursor that crossed a ?47 switch past an empty line: the refold opens a row for it.
+        (8, 2, "\u{1B}[?47hああ\u{1B}[?47l", 3, 7, TerminalCursor(row: 1, column: 1, isPendingWrap: false),
+         [true, false, false, false, false, false, false]),
+    ])
+    func narrowingBelowTheCursorColumnRoundTrips(
+        columns: Int,
+        rows: Int,
+        input: String,
+        newColumns: Int,
+        newRows: Int,
+        cursor: TerminalCursor,
+        softWraps: [Bool]
+    ) throws {
+        // Intent: the refold keeps a parked cursor's distance from its line head as folded
+        //   blanks (the audit's REFLOW-1), so a soft-wrapped row may hold only padding, and
+        //   state sync rebuilds that row, the cursor, and what a print and a widen do next.
+        // Why it exists: both inputs crashed the state-sync encoder on the precondition "a
+        //   projected soft-wrapped row must reach its margin" until commit dcb43e34 dropped it
+        //   (plan/2026-10-02-1848, entry 16). ghostty
+        //   clamps such a cursor into the last column instead
+        //   (`references/ghostty/src/terminal/PageList.zig#reflowRow`); DanTerm keeps the
+        //   distance on purpose, so the padding row's soft-wrap claim is right.
+        var source = try #require(Terminal(columns: columns, rows: rows))
+        source.feed(Array(input.utf8))
+        let oldColumn = try #require(source.geometry.cursor?.column)
+        source.resize(columns: newColumns, rows: newRows)
+        #expect(source.geometry.cursor == cursor)
+        #expect(source.geometry.rows.map(\.isSoftWrapped) == softWraps)
+        #expect(source.fullHistoryText == "")
+        var replica = try replicate(source)
+        expectObservableState(replica, equals: source, phase: "synchronized")
+
+        let print = Array("X".utf8)
+        source.feed(print)
+        replica.feed(print)
+        expectObservableState(replica, equals: source, phase: "printed")
+
+        // Widening absorbs the padding rows, and X lands where the cursor sat before.
+        source.resize(columns: columns, rows: rows)
+        replica.resize(columns: columns, rows: rows)
+        #expect(source.geometry.cursor == TerminalCursor(row: 0, column: oldColumn + 1, isPendingWrap: false))
+        #expect(source.screenText.hasPrefix(String(repeating: " ", count: oldColumn) + "X"))
+        expectObservableState(replica, equals: source, phase: "widened")
+    }
+
+    /// One step of a scripted source: bytes to feed, or a resize.
+    enum ScriptStep: Sendable {
+        case feed(String)
+        case resize(columns: Int, rows: Int)
+    }
+
+    @Test("state sync reaches the row after a soft-wrapped row without losing either row's wrap claim", arguments: [
+        // A padding row from the refold scrolls into history: an LF at the bottom severed the
+        // claim of the row it left.
+        (6, 2, [ScriptStep.feed("\u{1B}[1;6H"), .resize(columns: 2, rows: 2)]),
+        // A padding row after a row that wrapped by autowrap: nothing printed, so its state
+        // landed on the row before it and the row itself was lost.
+        (6, 2, [.feed("ab\u{1B}[1;6H"), .resize(columns: 2, rows: 2)]),
+        // The review's case 32: the height leg parks the cursor, the width leg opens a padding
+        // row for it, and that row goes into history.
+        (5, 6, [
+            .feed("\u{1B}[1;3H\u{1B}[6;1Hz"), .resize(columns: 7, rows: 7),
+            .feed("\u{1B}[3;1Habcdeあ"), .resize(columns: 4, rows: 2), .feed("\u{1B}[K"),
+        ]),
+        // An erase at the head of a continuation row: the CUF over it cleared the wrap.
+        (6, 3, [.feed("abcdefghij\u{1B}[2;1H\u{1B}[2X")]),
+        // The review's case 662: a row whose wide head the row before it printed.
+        (6, 6, [.feed("\u{1B}[?69l"), .resize(columns: 2, rows: 6), .feed("\u{1B}[6;1Hzああ")]),
+    ])
+    func synchronizationReachesTheRowAfterASoftWrap(
+        columns: Int,
+        rows: Int,
+        steps: [ScriptStep]
+    ) throws {
+        // Intent: every soft-wrapped row keeps its claim through a sync, wherever its painted
+        //   cells stop and whatever starts the row after it.
+        // Why it exists: commit dcb43e34 sent CR LF after a soft-wrapped row that stops short
+        //   of the margin, and an LF at the bottom severs that row's claim. A row that starts
+        //   with padding after an autowrap printed nothing, so it never left the row before.
+        //   The review of dcb43e34 found these (plan/2026-10-02-1848, entry 16).
+        var source = try #require(Terminal(columns: columns, rows: rows))
+        for step in steps {
+            switch step {
+            case let .feed(text): source.feed(Array(text.utf8))
+            case let .resize(columns, rows): source.resize(columns: columns, rows: rows)
+            }
+        }
+        var replica = try replicate(source)
+        expectObservableState(replica, equals: source, phase: "synchronized")
+        #expect(replica.fullHistoryText == source.fullHistoryText)
+
+        let print = Array("X\r\n\r\n\r\n".utf8)
+        source.feed(print)
+        replica.feed(print)
+        expectObservableState(replica, equals: source, phase: "printed")
+    }
+
     @Test("a primary height shrink that pushes a cursor's row into history clears its pending wrap", arguments: [
         ("\u{1B}[3;1Hghijk\u{1B}[5;1Hx\u{1B}[1;1Habcdef", ""),
         ("abcdef\u{1B}7\u{1B}[5;1Hx", "\u{1B}8"),
