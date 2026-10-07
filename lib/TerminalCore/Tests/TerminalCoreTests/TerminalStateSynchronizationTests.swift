@@ -649,9 +649,8 @@ struct TerminalStateSynchronizationTests {
         //   it missed a pending wrap that an inactive screen kept from narrower margins.
         // Scenario: one fixed random stream drives 300 small terminals through prints, cursor
         //   jumps, modes 47, 1049 and 69, and DECSLRM before their state fences. It enters the
-        //   alternate screen only from the primary, never resets mode 69, and sends no DECSC,
-        //   line feed, or wide glyph: bugs in those paths are open
-        //   (plan/2026-10-02-1848/FU3, FU5, FU6).
+        //   alternate screen only from the primary, and sends no DECSC, line feed, or wide
+        //   glyph: bugs in those paths are open (plan/2026-10-02-1848, entry 8 and FU6).
         var random = SynchronizationRandom(state: 69)
         func pick(_ count: UInt64) -> UInt64 { (random.next() >> 32) % count }
         for iteration in 0..<300 {
@@ -661,7 +660,8 @@ struct TerminalStateSynchronizationTests {
                 case 0, 1: "a"
                 case 2: "bcd"
                 case 3: "\u{1B}[\(pick(3) + 1);\(pick(6) + 1)H"
-                case 4, 5, 6: "\u{1B}[?69h"
+                case 4, 5: "\u{1B}[?69h"
+                case 6: "\u{1B}[?69l"
                 case 7, 8: "\u{1B}[\(pick(3) + 1);\(pick(3) + 4)s"
                 default:
                     "\u{1B}[?\(pick(2) == 0 ? "47" : "1049")"
@@ -697,6 +697,20 @@ struct TerminalStateSynchronizationTests {
         await #expect(processExitsWith: .success) {
             guard var source = Terminal(columns: 8, rows: 3) else { return }
             source.feed(Array("\u{1B}[?69h\u{1B}[1;5sabcde\u{1B}[?1049h\u{1B}[1;3s".utf8))
+            _ = source.stateSynchronization
+        }
+    }
+
+    @Test("a wrap from a pending wrap latched at a reset right margin can be synchronized")
+    func wrapFromResetMarginSynchronizes() async {
+        // Intent: state sync encodes a terminal after a print wraps from a pending wrap that a
+        //   narrower right margin latched before mode 69 reset.
+        // Why it exists: that wrap marked a row whose text stops short of the screen edge, and
+        //   the encoder's soft-wrap precondition then failed on every reconnect.
+        // Scenario: the FU3 probe from the review of commit 93894c07.
+        await #expect(processExitsWith: .success) {
+            guard var source = Terminal(columns: 8, rows: 3) else { return }
+            source.feed(Array("\u{1B}[?69h\u{1B}[1;4sabcd\u{1B}[?69lX".utf8))
             _ = source.stateSynchronization
         }
     }

@@ -9519,8 +9519,11 @@ public struct Terminal: Equatable, Sendable {
         // The wrap mark says the text continues at the first column of the next row, which is
         // true only when the wrap runs from the screen edge to the first column. Any other wrap
         // still moves to the left margin of the next row, and marks nothing
-        // (plan/2026-10-02-1848/I6).
-        let marksWrap = scrollingRectangle.isFullWidth(columnCount: columnCount)
+        // (plan/2026-10-02-1848/I6). The cursor column decides where the wrap starts: a pending
+        // wrap latched at a narrower right margin survives a reset of mode 69, so full-width
+        // margins now do not prove that the row reaches the screen edge.
+        let marksWrap = screen.cursor.column == columnCount - 1
+            && scrollingRectangle.isFullWidth(columnCount: columnCount)
         if marksWrap {
             screen.rows[screen.cursor.row].isSoftWrapped = true
         }

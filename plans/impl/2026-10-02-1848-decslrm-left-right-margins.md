@@ -240,7 +240,9 @@ replanning, which is less than what nvim's full repaint costs today.
 - [x] 4. fix(terminal): state sync latches a saved pending wrap under the margins it was saved with
 - [x] 5. fix(terminal): a narrow scroll that reaches the last column keeps the moved cell on a wide-wrapped row
 - [x] 6. fix(terminal): an inactive screen never holds a pending wrap, so state sync cannot trip its precondition
-- [ ] 7. perf(terminal): run the deferred PO8 benchmark for entries 2-6 against e381391b and record the verdicts. Measure 8a538a4a, 93894c07, and the final HEAD after entry 6, each against e381391b.
+- [x] 7. fix(terminal): a row is marked soft-wrapped only when the wrap happens at the last screen column
+- [ ] 8. fix(terminal): state sync replays a saved pending wrap without needing the cell that reached the margin
+- [ ] 9. perf(terminal): run the deferred PO8 benchmark for entries 2-8 against e381391b and record the verdicts. Measure 8a538a4a, 93894c07, and the final HEAD after entry 8, each against e381391b.
 
 ## Implementation notes
 
@@ -308,6 +310,12 @@ replanning, which is less than what nvim's full repaint costs today.
   or wide glyph. It enters the alternate screen only from the primary. Its
   prints are mostly single characters, so pending wraps are common. Without
   the entry 6 fix it fails on that precondition; with the fix it passes.
+- After commit 6, FU3 and FU5 became checklist entries 7 and 8, because both
+  crash the app on reconnect. Their probes now live in `### Review findings`.
+- Commit 7: the wrap mark now also needs the cursor at the last screen column.
+  The column records where the pending wrap was latched, while the margins at
+  wrap time may have reset since. The seeded test now resets mode 69 too. It
+  fails on the soft-wrap precondition without this fix and passes with it.
 
 ### Review findings
 
@@ -362,17 +370,7 @@ A review of commit 93894c07 found two major bugs. Entries 4 and 5 fix them.
     `SynchronizationRandom` fuzz test in `TerminalStateSynchronizationTests`
     with alternate-screen switches combined with DECSLRM, since it missed
     this case.
-
-## Follow Up
-
-- [ ] FU1. Run PO7, the manual acceptance check: in a launched slot, compare a
-  baseline and a candidate build under nvim with a 30-column left split and a
-  matched scroll input, and report bytes per scroll step and frames cut at the
-  64 KB buffer limit. Entry 3 did not run it.
-- [ ] FU2. CBT under DECOM does not stop at the left margin. xterm clamps it
-  there (`references/xterm/tabs.c#TabToPrevStop`). The plan's origin-mode list
-  does not name CBT, so entry 3 left it alone.
-- [ ] FU3. Wrap mark from a column short of the screen edge (I6).
+- **Entry 7 (was FU3, a crash from commit 3).** Wrap mark from a column short of the screen edge (I6).
   `Terminal.swift` `softWrap` marks the row whenever the rectangle is full
   width at wrap time, but a pending wrap latched at a narrower right margin
   survives `CSI ?69l`. Probe, 8x3: `CSI ?69h`, `CSI 1;4 s`, `abcd`,
@@ -381,12 +379,7 @@ A review of commit 93894c07 found two major bugs. Entries 4 and 5 fix them.
   crashes the app on reconnect: the same probe, then encode the state, fails
   the encoder's precondition "a projected soft-wrapped row must reach its
   margin". Commit 3 introduced it.
-- [ ] FU4. DECRC under DECOM clamps to the left margin. xterm's
-  `references/xterm/cursor.c#CursorSet` clamps the column to 0. Example:
-  `ESC 7` at column 0 with DECOM set, then `CSI ?69h`, `CSI 3;6 s`, `ESC 8`:
-  xterm restores column 0, DanTerm column 2. The row clamp has the same
-  divergence, and it predates this work.
-- [ ] FU5. State sync crashes when a saved slot holds a pending wrap over a
+- **Entry 8 (was FU5, a crash older than this plan).** State sync crashes when a saved slot holds a pending wrap over a
   cell that something later blanked. The encoder's precondition "pending wrap
   must be backed by the cell that reached the margin" fails, so the app
   crashes on reconnect. This predates the plan: every probe below crashes at
@@ -398,6 +391,21 @@ A review of commit 93894c07 found two major bugs. Entries 4 and 5 fix them.
   (`references/xterm/cursor.c#CursorRestoreFlags`), so the ideal fix is
   for the encoder to stop needing a backing cell, not for the terminal to
   drop the flag.
+
+## Follow Up
+
+- [ ] FU1. Run PO7, the manual acceptance check: in a launched slot, compare a
+  baseline and a candidate build under nvim with a 30-column left split and a
+  matched scroll input, and report bytes per scroll step and frames cut at the
+  64 KB buffer limit. Entry 3 did not run it.
+- [ ] FU2. CBT under DECOM does not stop at the left margin. xterm clamps it
+  there (`references/xterm/tabs.c#TabToPrevStop`). The plan's origin-mode list
+  does not name CBT, so entry 3 left it alone.
+- [ ] FU4. DECRC under DECOM clamps to the left margin. xterm's
+  `references/xterm/cursor.c#CursorSet` clamps the column to 0. Example:
+  `ESC 7` at column 0 with DECOM set, then `CSI ?69h`, `CSI 3;6 s`, `ESC 8`:
+  xterm restores column 0, DanTerm column 2. The row clamp has the same
+  divergence, and it predates this work.
 - [ ] FU6. State sync diverges after a wide glyph prints over a row that
   holds a wide-wrap spacer. Probe, 6x3: `CSI ?1049h`, `ESC 7`, `ab`, `ESC 7`,
   `ab`, `CSI 4 G`, `ab界`, `ESC 8`, `界`, then sync. Screen text matches

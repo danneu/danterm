@@ -271,6 +271,21 @@ struct TerminalLeftRightMarginTests {
         #expect(terminal.geometry.rows[0].isSoftWrapped)
     }
 
+    @Test("a pending wrap latched at a narrower right margin marks nothing after mode 69 resets")
+    func pendingWrapFromNarrowMarginMarksNothing() throws {
+        // Intent: pin plan/2026-10-02-1848/I6 for a wrap whose pending state outlived the margin
+        //   it was latched at.
+        // Why it exists: the wrap marked its row whenever the rectangle spanned the full width
+        //   at wrap time, so the row joined the next one across blank columns, and state sync
+        //   crashed on the soft-wrapped row that stopped short of the screen edge.
+        // Scenario: the FU3 probe from the review of commit 93894c07.
+        var terminal = try #require(Terminal(columns: 8, rows: 3))
+        terminal.feed(Array("\u{1B}[?69h\u{1B}[1;4sabcd\u{1B}[?69lX".utf8))
+        #expect(terminal.screenText == "abcd    \nX       \n        ")
+        #expect(terminal.geometry.rows[0].isSoftWrapped == false)
+        #expect(terminal.fullHistoryText == "abcd\nX")
+    }
+
     @Test("a narrow scroll keeps every row's wrap mark")
     func narrowScrollKeepsWrapMarks() throws {
         var terminal = try #require(Terminal(columns: 4, rows: 3))
