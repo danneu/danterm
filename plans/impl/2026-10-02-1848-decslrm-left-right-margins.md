@@ -254,7 +254,7 @@ replanning, which is less than what nvim's full repaint costs today.
 - [x] 18. test(terminal): pin that state sync keeps the cell geometry after a wide glyph prints over a wide-wrap spacer
 - [x] 19. fix(terminal): a resize never stores a wide tail or spacer head without its wide head
 - [x] 20. docs(terminal): document the private OSC 133;S state-sync keys
-- [ ] 21. test(terminal): run PO7, the nvim left-split acceptance check, in a launch slot
+- [x] 21. test(terminal): run PO7, the nvim left-split acceptance check, in a launch slot
 - [ ] 22. perf(terminal): run the deferred PO8 benchmark for entries 2-11 against e381391b and record the verdicts. Measure 8a538a4a, 93894c07, and the final HEAD after entry 11, each against e381391b.
 
 ## Implementation notes
@@ -496,6 +496,53 @@ replanning, which is less than what nvim's full repaint costs today.
   133, because that doc is the contract for what the parser accepts, and
   any program can send them. The section lists every `S` key, not only
   `wrap`, `mark`, and `pending-wrap`, so the list is complete.
+- Commit 21, PO7 verdict: **the bytes claim passes, and the cut-frame claim
+  is inconclusive in this setup.**
+  - Method. The baseline is 4aa78095, the parent of e381391b, built in its
+    own worktree. The candidate is 688b52bd. Each build ran in its own launch
+    slot, at the same time, with the same input. Each pane was pinned with
+    `pane resize`. Both ran nvim v0.12.4 as
+    `nvim --clean -n -S init.lua charproc.c`. The file is a copy of
+    `references/xterm/charproc.c`. `init.lua` sets `termguicolors`,
+    `mouse=a` and `number`, starts treesitter, opens a 30-column
+    `topleft vnew` with a 200-line listing, and focuses the right window.
+    Each run started from `1000Gzt` and sent 60 SGR wheel-down events
+    (`CSI < 65;100;20 M`) through `pane input`. A followed raw `pane tape`
+    from `--from-now` recorded each run. The counts below cover the feed
+    bytes after the first wheel event. A frame is the bytes from
+    `CSI ? 2026 h` to `CSI ? 2026 l`. A frame of 63 KiB or more counts as
+    cut at the buffer limit. Both builds ended on line 1180 in every run.
+  - Pacing. "Paced" sends one event per `pane input` call. "Burst" sends 5
+    events per call, 12 calls. "Batch" sends all 60 events in one call, so
+    nvim reads them all before it redraws.
+
+    | Grid | Pacing | Events | Bytes/step, base -> cand | Cut frames, base -> cand | Largest frame, base -> cand |
+    |---|---|---|---|---|---|
+    | 160x48 | paced | 60 | 13,012 -> 1,024 | 0 -> 0 | 16,517 -> 2,210 |
+    | 160x48 | burst | 60 | 3,324 -> 1,005 | 0 -> 0 | 18,420 -> 5,902 |
+    | 240x70 | burst | 60 | 4,534 -> 1,002 | 0 -> 0 | 24,726 -> 6,058 |
+    | 160x48 | batch | 60 | 1,106 -> 1,001 | 1 -> 0 | 65,425 -> 60,064 |
+    | 240x70 | batch | 60 | 1,233 -> 998 | 1 -> 0 | 65,429 -> 59,869 |
+
+  - The tape. The candidate's tape shows `CSI ? 69 h`, `CSI 32;240 s`, one
+    `CSI 3 M` per wheel-down step, `CSI 1;240 s`, and `CSI ? 69 l`. A
+    wheel-up step shows `CSI 3 L`. The baseline's tape has no mode 69, no
+    DECSLRM, and no IL or DL.
+  - Bytes. When nvim redraws after each event or each small burst, bytes
+    per step drop by 3.3x to 12.7x. The candidate stays near 1 KB per step
+    at both grids. The baseline grows with the window's area.
+  - Cut frames. Only the batch runs reached the 64 KB limit in the
+    baseline: one cut frame each. The candidate cut none, but its single
+    frame came within about 5 KB of the limit. nvim scrolls once per event
+    even when the 180 scrolled lines exceed the window's height, so bytes
+    per step barely drop in the batch runs. A batch of about 65 events or
+    more would cut a candidate frame too. In paced and burst runs, the
+    baseline's redraws stayed between 13 and 25 KB, well below the limit.
+    So this setup does not reproduce the incident's 88 cut frames, whose
+    row-by-row repaints each filled the 64 KB buffer. The incident's nvim
+    config and window size were not available. A guess, not checked: its
+    highlighting emits more bytes per cell. FU11 reruns the cut-frame half
+    under that config.
 
 ### Review findings
 
@@ -737,6 +784,13 @@ Review of dcb43e34 and 64869980 (entries 14-15):
 - [ ] FU10. (Promoted to entry 20.) Document the private `OSC 133;S` row-state keys (`wrap=`,
   `mark=`, and `pending-wrap=`) in `docs/terminal-capabilities.md` or the
   engine design doc. None of them are documented today.
+- [ ] FU11. Rerun the cut-frame half of PO7 with the user's own nvim config,
+  colorscheme, and window size from the incident. Under `nvim --clean`, the
+  baseline's redraw for one scroll step stayed between 13 and 25 KB, so
+  frames were cut only when nvim read all 60 events at once (commit 21's
+  verdict in `Implementation notes`). The claim that cut frames drop sharply
+  needs a setup whose baseline redraw for one step nears 64 KB, as the
+  incident's did.
 
 ## Out of scope findings
 
