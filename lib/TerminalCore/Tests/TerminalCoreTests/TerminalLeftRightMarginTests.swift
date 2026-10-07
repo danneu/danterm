@@ -340,6 +340,25 @@ struct TerminalLeftRightMarginTests {
         }
     }
 
+    @Test("CBT stops at the left margin only under origin mode, as xterm's TabToPrevStop does")
+    func backTabStopsAtTheLeftMarginUnderOriginMode() throws {
+        // Stops at columns 1 and 3; margins at columns 3 through 6 of 8, zero-based 2 through 5.
+        // xterm clamps each step to `ScrnLeftMargin` only when DECOM is set, so without it CBT
+        // passes the margin, and with mode 69 reset the clamp is column 0.
+        let cases: [(String, Int)] = [
+            ("\u{1B}[?69h\u{1B}[3;6s\u{1B}[?6h\u{1B}[1;4H\u{1B}[Z", 3),
+            ("\u{1B}[?69h\u{1B}[3;6s\u{1B}[?6h\u{1B}[1;4H\u{1B}[2Z", 2),
+            ("\u{1B}[?69h\u{1B}[3;6s\u{1B}[?6h\u{1B}[1;2H\u{1B}[Z", 2),
+            ("\u{1B}[?69h\u{1B}[3;6s\u{1B}[1;6H\u{1B}[2Z", 1),
+            ("\u{1B}[?69h\u{1B}[3;6s\u{1B}[?69l\u{1B}[?6h\u{1B}[1;6H\u{1B}[3Z", 0),
+        ]
+        for (sequence, column) in cases {
+            var terminal = try #require(Terminal(columns: 8, rows: 2))
+            terminal.feed(Array("\u{1B}[3g\u{1B}[1;2H\u{1B}H\u{1B}[1;4H\u{1B}H\(sequence)".utf8))
+            #expect(terminal.geometry.cursor?.column == column, "\(sequence.debugDescription)")
+        }
+    }
+
     @Test("origin mode addresses, confines, and reports columns relative to the left margin")
     func originModeColumns() throws {
         var terminal = try #require(Terminal(columns: 8, rows: 4))

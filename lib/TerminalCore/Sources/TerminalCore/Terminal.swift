@@ -7689,8 +7689,15 @@ public struct Terminal: Equatable, Sendable {
         if forward {
             moveToTabStop(column: min(column ?? tabRightLimit, tabRightLimit))
         } else {
-            moveToTabStop(column: column ?? 0)
+            moveToTabStop(column: max(column ?? 0, tabLeftLimit))
         }
+    }
+
+    /// The column CBT stops at: the left margin under origin mode, else column 0, as in xterm's
+    /// `TabToPrevStop`. Like `tabRightLimit` it applies even to a cursor already outside the
+    /// margin, which then moves right onto it.
+    private var tabLeftLimit: Int {
+        positioningOriginColumn
     }
 
     /// The column HT and CHT stop at when no tab stop lies before it: the right margin, as in

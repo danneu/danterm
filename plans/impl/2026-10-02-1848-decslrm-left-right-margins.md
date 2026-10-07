@@ -242,7 +242,9 @@ replanning, which is less than what nvim's full repaint costs today.
 - [x] 6. fix(terminal): an inactive screen never holds a pending wrap, so state sync cannot trip its precondition
 - [x] 7. fix(terminal): a row is marked soft-wrapped only when the wrap happens at the last screen column
 - [x] 8. fix(terminal): state sync replays a saved pending wrap without needing the cell that reached the margin
-- [ ] 9. perf(terminal): run the deferred PO8 benchmark for entries 2-8 against e381391b and record the verdicts. Measure 8a538a4a, 93894c07, and the final HEAD after entry 8, each against e381391b.
+- [x] 9. fix(terminal): CBT under origin mode stops at the left margin, as in xterm
+- [ ] 10. fix(terminal): DECRC under origin mode clamps to the screen, not the margins, as in xterm
+- [ ] 11. perf(terminal): run the deferred PO8 benchmark for entries 2-10 against e381391b and record the verdicts. Measure 8a538a4a, 93894c07, and the final HEAD after entry 10, each against e381391b.
 
 ## Implementation notes
 
@@ -329,6 +331,15 @@ replanning, which is less than what nvim's full repaint costs today.
   The row state now has a `hard-erased` value. The seeded test now also sends
   DECSC, DECRC, line feeds and ED. It fails on the old precondition without
   this fix and passes with it.
+- After commit 8, FU2 and FU4 became checklist entries 9 and 10, so the
+  benchmark moved to entry 11 and measures the HEAD after entry 10. Their
+  text now lives in `### Review findings`.
+- Commit 9: xterm's `TabToPrevStop` clamps each CBT step to `ScrnLeftMargin`
+  only when DECOM is set. `ScrnLeftMargin` is column 0 while mode 69 is
+  reset. So DanTerm's CBT floor is the DECOM origin column, which already
+  falls back to 0. Without DECOM, CBT still passes the left margin. Like
+  HT, the floor also applies to a cursor outside the margin, so such a
+  cursor moves right onto it.
 
 ### Review findings
 
@@ -404,6 +415,14 @@ A review of commit 93894c07 found two major bugs. Entries 4 and 5 fix them.
   (`references/xterm/cursor.c#CursorRestoreFlags`), so the ideal fix is
   for the encoder to stop needing a backing cell, not for the terminal to
   drop the flag.
+- **Entry 9 (was FU2).** CBT under DECOM does not stop at the left margin. xterm clamps it
+  there (`references/xterm/tabs.c#TabToPrevStop`). The plan's origin-mode list
+  does not name CBT, so entry 3 left it alone.
+- **Entry 10 (was FU4).** DECRC under DECOM clamps to the left margin. xterm's
+  `references/xterm/cursor.c#CursorSet` clamps the column to 0. Example:
+  `ESC 7` at column 0 with DECOM set, then `CSI ?69h`, `CSI 3;6 s`, `ESC 8`:
+  xterm restores column 0, DanTerm column 2. The row clamp has the same
+  divergence, and it predates this work.
 
 ## Follow Up
 
@@ -411,14 +430,6 @@ A review of commit 93894c07 found two major bugs. Entries 4 and 5 fix them.
   baseline and a candidate build under nvim with a 30-column left split and a
   matched scroll input, and report bytes per scroll step and frames cut at the
   64 KB buffer limit. Entry 3 did not run it.
-- [ ] FU2. CBT under DECOM does not stop at the left margin. xterm clamps it
-  there (`references/xterm/tabs.c#TabToPrevStop`). The plan's origin-mode list
-  does not name CBT, so entry 3 left it alone.
-- [ ] FU4. DECRC under DECOM clamps to the left margin. xterm's
-  `references/xterm/cursor.c#CursorSet` clamps the column to 0. Example:
-  `ESC 7` at column 0 with DECOM set, then `CSI ?69h`, `CSI 3;6 s`, `ESC 8`:
-  xterm restores column 0, DanTerm column 2. The row clamp has the same
-  divergence, and it predates this work.
 - [ ] FU6. State sync diverges after a wide glyph prints over a row that
   holds a wide-wrap spacer. Probe, 6x3: `CSI ?1049h`, `ESC 7`, `ab`, `ESC 7`,
   `ab`, `CSI 4 G`, `ab界`, `ESC 8`, `界`, then sync. Screen text matches
