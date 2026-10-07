@@ -954,6 +954,39 @@ struct TerminalStateSynchronizationTests {
         expectObservableState(replica, equals: source, phase: "printed")
     }
 
+    @Test("state sync keeps the spacer head of a row that wrapped before a wide character", arguments: [
+        // The live row: the wide print wrapped it, and the cursor went back to it.
+        (3, 4, [ScriptStep.feed("ああ\u{1B}[H")]),
+        // The refold wrapped it, and parked the cursor on it.
+        (8, 3, [.feed("\u{1B}[2;1Habあc\u{1B}[3;1Hz\u{1B}[1;1Habcdef"), .resize(columns: 3, rows: 3)]),
+    ])
+    func synchronizationKeepsTheCursorRowsWideWrapSpacer(
+        columns: Int,
+        rows: Int,
+        steps: [ScriptStep]
+    ) throws {
+        // Intent: a row that wrapped before a wide character keeps its spacer head through a
+        //   sync, also when the cursor sits on it.
+        // Why it exists: the row state said only "soft", so the cursor row's state, sent last,
+        //   dropped the wide-wrap provenance the spacer is derived from, and the replica showed
+        //   padding (plan/2026-10-02-1848, entry 17, was FU8).
+        var source = try #require(Terminal(columns: columns, rows: rows))
+        for step in steps {
+            switch step {
+            case let .feed(text): source.feed(Array(text.utf8))
+            case let .resize(columns, rows): source.resize(columns: columns, rows: rows)
+            }
+        }
+        #expect(source.cell(row: 0, column: 2)?.kind == .spacerHead)
+        var replica = try replicate(source)
+        expectObservableState(replica, equals: source, phase: "synchronized")
+
+        let print = Array("X\r\n\r\n\r\n".utf8)
+        source.feed(print)
+        replica.feed(print)
+        expectObservableState(replica, equals: source, phase: "printed")
+    }
+
     @Test("a primary height shrink that pushes a cursor's row into history clears its pending wrap", arguments: [
         ("\u{1B}[3;1Hghijk\u{1B}[5;1Hx\u{1B}[1;1Habcdef", ""),
         ("abcdef\u{1B}7\u{1B}[5;1Hx", "\u{1B}8"),

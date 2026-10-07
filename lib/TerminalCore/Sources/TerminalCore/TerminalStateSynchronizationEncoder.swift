@@ -803,13 +803,18 @@ struct TerminalStateSynchronizationEncoder {
             case .output: "output"
             case .vacated: "vacated"
             }
-            // The erase provenance rides a hard row too: a saved pending wrap restored over that
-            // erased last cell marks a wrap claim the erase already withdrew.
-            let wrap = switch (row.isSoftWrapped, row.marginProvenance == .erase) {
-            case (true, true): "stale"
-            case (true, false): "soft"
-            case (false, true): "hard-erased"
-            case (false, false): "hard"
+            // Every pair of claim and provenance has its own value, because the state is sent
+            // last for the cursor's row and overwrites what the paint left there. The erase
+            // provenance rides a hard row too: a saved pending wrap restored over that erased
+            // last cell marks a wrap claim the erase already withdrew. The wide-wrap provenance
+            // is what derives a soft row's spacer head from the wide head after it.
+            let wrap = switch (row.isSoftWrapped, row.marginProvenance) {
+            case (true, .erase): "stale"
+            case (true, .content): "soft"
+            case (true, .wideWrap): "wide"
+            case (false, .erase): "hard-erased"
+            case (false, .content): "hard"
+            case (false, .wideWrap): "hard-wide"
             }
             append("\u{1B}]133;S;mark=\(mark);wrap=\(wrap)\u{7}")
         }

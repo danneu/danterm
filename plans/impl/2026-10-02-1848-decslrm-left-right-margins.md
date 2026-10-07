@@ -250,7 +250,12 @@ replanning, which is less than what nvim's full repaint costs today.
 - [x] 14. fix(terminal): the pending wrap belongs to the terminal and survives a screen switch, as in xterm
 - [x] 15. fix(terminal): a resize that parks the cursor on row 0 because its row left clears its pending wrap
 - [x] 16. fix(terminal): state sync keeps the wrap claim of a soft-wrapped row that stops short of the margin
-- [ ] 17. perf(terminal): run the deferred PO8 benchmark for entries 2-11 against e381391b and record the verdicts. Measure 8a538a4a, 93894c07, and the final HEAD after entry 11, each against e381391b.
+- [x] 17. fix(terminal): state sync keeps a spacer head that ends a soft-wrapped row before a wide character
+- [ ] 18. fix(terminal): state sync keeps the cell geometry after a wide glyph prints over a wide-wrap spacer
+- [ ] 19. fix(terminal): a resize never stores a wide tail or spacer head without its wide head
+- [ ] 20. docs(terminal): document the private OSC 133;S state-sync keys
+- [ ] 21. test(terminal): run PO7, the nvim left-split acceptance check, in a launch slot
+- [ ] 22. perf(terminal): run the deferred PO8 benchmark for entries 2-11 against e381391b and record the verdicts. Measure 8a538a4a, 93894c07, and the final HEAD after entry 11, each against e381391b.
 
 ## Implementation notes
 
@@ -455,6 +460,20 @@ replanning, which is less than what nvim's full repaint costs today.
 - Commit 16: the review's "cursor row loses a spacer" probe (3x4, `ああ`,
   `CSI H`) shows FU8's symptom: a spacer head on the cursor's row arrives as
   padding. It is merged into FU8.
+- After commit 16, the coordinator promoted FU8, FU6, FU9, FU10, and FU1 to
+  entries 17-21, in that order. The benchmark moved to entry 22 and keeps
+  its text.
+- Commit 17: both FU8 probes share one cause. A row that wraps before a
+  wide character stores padding at its margin with `.wideWrap` provenance,
+  and the projection derives the spacer head from that provenance. The
+  row-state key said only `soft`, which the replica reads as `.content`.
+  The paint left the right provenance, because the deferred wide head
+  reprints after the row state, but the encoder sends the cursor row's
+  state last, and that cleared it. So the spacer showed only when the
+  cursor sat on that row. The `wrap=` value now covers every pair of claim
+  and provenance: `wide` and `hard-wide` join the four old values. A hard
+  row keeps `.wideWrap` only until something reclaims its wrap, but the
+  key is total, so no pair can be lost.
 
 ### Review findings
 
@@ -671,16 +690,16 @@ Review of dcb43e34 and 64869980 (entries 14-15):
 
 ## Follow Up
 
-- [ ] FU1. Run PO7, the manual acceptance check: in a launched slot, compare a
+- [ ] FU1. (Promoted to entry 21.) Run PO7, the manual acceptance check: in a launched slot, compare a
   baseline and a candidate build under nvim with a 30-column left split and a
   matched scroll input, and report bytes per scroll step and frames cut at the
   64 KB buffer limit. Entry 3 did not run it.
-- [ ] FU6. State sync diverges after a wide glyph prints over a row that
+- [ ] FU6. (Promoted to entry 18.) State sync diverges after a wide glyph prints over a row that
   holds a wide-wrap spacer. Probe, 6x3: `CSI ?1049h`, `ESC 7`, `ab`, `ESC 7`,
   `ab`, `CSI 4 G`, `ab界`, `ESC 8`, `界`, then sync. Screen text matches
   (`"ab界b \n界    \n      "`), but the replica's cell geometry differs.
   This predates the plan: it diverges at e381391b too.
-- [ ] FU8. State sync turns a wide-wrap spacer head in a refolded history
+- [ ] FU8. (Promoted to entry 17.) State sync turns a wide-wrap spacer head in a refolded history
   row into padding. Probe, 8x3: `CSI 2;1 H`, `abあc`, `CSI 3;1 H`, `z`,
   `CSI 1;1 H`, `abcdef`, resize to 3x3, then sync. The source's history row
   "ab" ends in a spacer head before あ, but the replica's ends in padding,
@@ -689,11 +708,11 @@ Review of dcb43e34 and 64869980 (entries 14-15):
   row: 3x4, `ああ`, `CSI H`, then sync. The replica turns row 0's spacer
   cell into padding. That predates the plan. Both probes leave the cursor on
   the row that ends in the spacer head.
-- [ ] FU9. A resize trips a debug assertion: 8x4, `CSI 3;1 H` `abcdeあ`
+- [ ] FU9. (Promoted to entry 19.) A resize trips a debug assertion: 8x4, `CSI 3;1 H` `abcdeあ`
   twice, `あ`, resize to 3x1, resize to 3x6, `CSI 5;1 H`, resize to 7x1. It
   fails in `LogicalLineStore.swift` with "a stored wide tail or spacer head
   requires an earlier wide head". The parent of dcb43e34 is not checked.
-- [ ] FU10. Document the private `OSC 133;S` row-state keys (`wrap=`,
+- [ ] FU10. (Promoted to entry 20.) Document the private `OSC 133;S` row-state keys (`wrap=`,
   `mark=`, and `pending-wrap=`) in `docs/terminal-capabilities.md` or the
   engine design doc. None of them are documented today.
 
