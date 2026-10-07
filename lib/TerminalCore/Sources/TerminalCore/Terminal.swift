@@ -3267,8 +3267,9 @@ public struct Terminal: Equatable, Sendable {
     /// `scrollProjection.topRow`, which is retained-relative and plateaus once history
     /// eviction begins, this stays monotone while the primary viewport follows live output.
     /// On the alternate screen the origin is fixed, so a primary eviction or `CSI 3 J` does
-    /// not move it. It is comparable only within one numbering; see `viewportPosition`.
-    public var absoluteViewportTopRow: Int {
+    /// not move it. It is comparable only within one numbering, so it stays internal and the
+    /// public read is `viewportPosition`.
+    var absoluteViewportTopRow: Int {
         activeStream.origin + scrollProjection.topRow
     }
 

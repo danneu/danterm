@@ -179,6 +179,7 @@ struct TerminalViewportTests {
         //   the terminal is hard reset.
         var terminal = try #require(Terminal(columns: 4, rows: 2))
         let start = terminal.viewportPosition
+        #expect(start == .initial)
         terminal.feed(Array("a\r\nb\r\nc\r\nd".utf8))
         let scrolled = terminal.viewportPosition
         #expect(scrolled.rowsAdvanced(since: start) == 2)

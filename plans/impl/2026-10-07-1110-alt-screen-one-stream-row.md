@@ -172,6 +172,14 @@ primary history is not in the stream.
   bump sits in `resize` rather than in `resizeWidth`, because on the alternate screen the
   alternate grid's rectangle resize is also a width change, and `resize` is the one place
   that sees both screens.
+- C6 makes the raw reads internal: `Terminal.absoluteViewportTopRow` (kept, because
+  `viewportPosition` and the TerminalCore tests read it) and `TerminalViewportPosition`'s
+  `numbering`, `absoluteTopRow` and memberwise init. `rowsAdvanced(since:)` is the only
+  public read. The UI-test double uses the new `TerminalViewportPosition.initial`, a new
+  terminal's position, rather than a public raw initializer that would let any consumer
+  build positions from raw rows. FU4's doc-phrase part had already landed with C4.
+  `scripts/research/33/t9-damage-at-budget-probe.sh` uses `@testable import` and still
+  compiles. The t5 probe is frozen and does not build at HEAD.
 - `scripts/terminal-backend-boundary-lint.sh` now allows `TerminalDeliveryShapeSampler.swift`
   to import `TerminalCore`, so the sampler holds the engine's position value and its rule
   directly. The other option kept the boundary but moved the sampler's baseline into
@@ -191,7 +199,7 @@ primary history is not in the stream.
   narrowing resize (probe: 20-col pane, 50 long lines, resize to 5 cols) and the sampler
   inflates h91plus. Start a new numbering in `Terminal.swift#resize` when the column count
   changes; height-only resizes may keep it. Add a test. Predates C2; same bug class.
-- [ ] FU4. Make "no consumer can subtract across numberings" true by construction: make
+- [x] FU4. Make "no consumer can subtract across numberings" true by construction: make
   `Terminal.absoluteViewportTopRow` and `TerminalViewportPosition.absoluteTopRow` internal
   (TerminalCore tests use `@testable import`), keep `rowsAdvanced(since:)` as the only
   public read, give the UI-test double a public way to build a position, and fix the stale
@@ -213,4 +221,4 @@ primary history is not in the stream.
 - [x] C3. docs(terminal): record that alternate-screen selection addresses the alternate grid alone (FU2)
 - [x] C4. fix(terminal): anchor the alternate screen's viewport position to its stream origin — `Terminal.swift#absoluteViewportTopRow` and the damage snapshot's `absoluteTopRow` add `evictedRowCount`, so a primary eviction or `CSI 3 J` while the alt screen is active moves the position within one numbering (probe: 50 history lines, `ESC[?1049h`, `ESC[3J` → `rowsAdvanced` = 49; sampler counts 49 lines; snapshot forces a spurious full repaint). Compute both as `activeStream.origin + scrollProjection.topRow` (static `stream.origin` in the snapshot) and add an alt-screen `CSI 3 J` case to the viewport-position test. Also revisit the C1 implementation note that says these values stay unchanged on both screens.
 - [x] C5. fix(terminal): start a new viewport numbering when a resize changes the column count (FU3)
-- [ ] C6. refactor(terminal): make the raw viewport row internal so only rowsAdvanced(since:) is public (FU4)
+- [x] C6. refactor(terminal): make the raw viewport row internal so only rowsAdvanced(since:) is public (FU4)

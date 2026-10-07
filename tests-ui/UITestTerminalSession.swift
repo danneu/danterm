@@ -67,7 +67,7 @@ final class FakeTerminalPaneSessionController: TerminalPaneSessionControlling {
     /// Stands in for the real controller's viewport position, which the
     /// delivery-shape sampler's call site reads. Same contract as
     /// `fenceMetrics`: the harness never samples, so a frozen zero suffices.
-    let viewportPosition = TerminalViewportPosition(numbering: 0, absoluteTopRow: 0)
+    let viewportPosition = TerminalViewportPosition.initial
     private(set) var renderTheme = RenderTheme.dark
     private(set) var appliedThemes: [RenderTheme] = []
     var viewportState: TerminalPaneViewportState

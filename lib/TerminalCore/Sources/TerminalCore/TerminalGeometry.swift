@@ -320,20 +320,25 @@ public struct TerminalScrollProjection: Equatable, Sendable {
 ///
 /// A screen switch, a hard reset, and a width change each start a new numbering: the primary
 /// and alternate screens count their rows from different origins, a hard reset restarts the
-/// eviction count, and a width change refolds history into a different number of rows. `rowsAdvanced(since:)` refuses to compare across that boundary, which is what keeps
-/// a switch from reading as a whole history of scrolled lines.
+/// eviction count, and a width change refolds history into a different number of rows.
+/// `rowsAdvanced(since:)` refuses to compare across that boundary, which is what keeps a
+/// switch from reading as a whole history of scrolled lines. It is the only public read: the
+/// raw row and the numbering stay internal, so no consumer can subtract two raw rows itself.
 public struct TerminalViewportPosition: Equatable, Sendable {
     /// Opaque identity of the row numbering `absoluteTopRow` counts in.
-    public let numbering: UInt64
+    let numbering: UInt64
 
     /// The top row in absolute, eviction-corrected coordinates within `numbering`.
-    public let absoluteTopRow: Int
+    let absoluteTopRow: Int
 
-    /// Creates a position; test doubles use it to stand in for a live terminal.
-    public init(numbering: UInt64, absoluteTopRow: Int) {
+    init(numbering: UInt64, absoluteTopRow: Int) {
         self.numbering = numbering
         self.absoluteTopRow = absoluteTopRow
     }
+
+    /// The position of a new terminal's viewport, before any output. A test double that never
+    /// scrolls returns it as its whole contract.
+    public static let initial = TerminalViewportPosition(numbering: 0, absoluteTopRow: 0)
 
     /// Signed rows the window advanced since `earlier`, or nil when the two positions count
     /// rows in different numberings and so have no meaningful difference.

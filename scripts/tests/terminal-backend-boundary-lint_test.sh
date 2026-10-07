@@ -22,7 +22,8 @@ ENGINE_MODULES=(
 mkdir -p "$TMP/allowed" "$TMP/denied"
 
 # Every engine module is importable from every adapter file.
-for file in SwiftTerminalSessionView.swift SwiftTerminalBackend.swift ThemeRenderBridge.swift TerminalBenchmark.swift; do
+for file in SwiftTerminalSessionView.swift SwiftTerminalBackend.swift ThemeRenderBridge.swift \
+    TerminalLinkURL.swift TerminalDeliveryShapeSampler.swift TerminalBenchmark.swift; do
     for module in "${ENGINE_MODULES[@]}"; do
         printf 'import %s\n' "$module" > "$TMP/allowed/$file"
         "$LINT" "$TMP/allowed" >/dev/null \
