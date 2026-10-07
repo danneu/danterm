@@ -461,8 +461,10 @@ struct TerminalStateSynchronizationEncoder {
     ///
     /// The live screen is painted by now, so only that same cell can latch without changing
     /// the grid. It is always there: every operation that changes the cell under a live pending
-    /// wrap also clears the wrap, and a screen switch clears it on both screens. A saved slot
-    /// has no such guarantee, which is why `appendSavedCursor` latches before the paint.
+    /// wrap also clears the wrap, a screen switch clears it on both screens, and a resize clears
+    /// it when its clamp moves the cursor to another row (`Terminal.swift#clampScreenCursorState`).
+    /// A saved slot has no such guarantee, which is why `appendSavedCursor` latches before the
+    /// paint.
     private func appendPendingWrap(
         at position: Terminal.CellPosition,
         in targetScreen: Terminal.ScreenState,

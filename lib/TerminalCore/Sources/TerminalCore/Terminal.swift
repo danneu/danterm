@@ -8050,7 +8050,14 @@ public struct Terminal: Equatable, Sendable {
         clampScreenCursorState(&alternate)
     }
 
+    /// Clamps a screen's live cursor and saved slot into the resized grid.
+    ///
+    /// A pending wrap stays only where it was latched: on the last column of the same row. A
+    /// clamp that moves the position to another row leaves the wrap over a cell that never
+    /// reached the margin, which state sync cannot replay for the live cursor.
     private func clampScreenCursorState(_ screen: inout ScreenState) {
+        let cursorRow = screen.cursor.row
+        let savedRow = screen.control.savedCursor.position.row
         clampPosition(&screen.cursor, isPendingWrap: screen.isPendingWrap, in: screen.rows)
         clampPosition(
             &screen.control.savedCursor.position,
@@ -8058,8 +8065,10 @@ public struct Terminal: Equatable, Sendable {
             in: screen.rows
         )
         screen.isPendingWrap = screen.isPendingWrap
+            && screen.cursor.row == cursorRow
             && screen.cursor.column == columnCount - 1
         screen.control.savedCursor.isPendingWrap = screen.control.savedCursor.isPendingWrap
+            && screen.control.savedCursor.position.row == savedRow
             && screen.control.savedCursor.position.column == columnCount - 1
     }
 

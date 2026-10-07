@@ -244,7 +244,7 @@ replanning, which is less than what nvim's full repaint costs today.
 - [x] 8. fix(terminal): state sync replays a saved pending wrap without needing the cell that reached the margin
 - [x] 9. fix(terminal): CBT under origin mode stops at the left margin, as in xterm
 - [x] 10. fix(terminal): DECRC under origin mode no longer clamps to the top and left margins, as in xterm
-- [ ] 11. fix(terminal): a resize that moves the cursor to another row clears its pending wrap
+- [x] 11. fix(terminal): a resize that moves the cursor to another row clears its pending wrap
 - [ ] 12. perf(terminal): run the deferred PO8 benchmark for entries 2-11 against e381391b and record the verdicts. Measure 8a538a4a, 93894c07, and the final HEAD after entry 11, each against e381391b.
 
 ## Implementation notes
@@ -353,6 +353,13 @@ replanning, which is less than what nvim's full repaint costs today.
 - After commit 9, a review of commits 6-8 added entry 11 (a resize crash),
   FU7, and one out-of-scope finding. The benchmark moved to entry 12 and
   measures the HEAD after entry 11.
+- Commit 11: `Terminal.swift#clampScreenCursorState` keeps a pending wrap
+  only when the clamp leaves the position on the same row and on the last
+  column. It serves both screens and both the live cursor and the saved
+  slot. The primary screen's reflow places the cursor with its content
+  first, so the clamp moves a row only when the cell under the wrap is gone.
+  The fix works within the current per-screen pending-wrap model. It does
+  not depend on the open ownership question in `## Out of scope findings`.
 
 ### Review findings
 

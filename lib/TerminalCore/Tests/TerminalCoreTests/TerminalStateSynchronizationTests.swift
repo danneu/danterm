@@ -740,6 +740,51 @@ struct TerminalStateSynchronizationTests {
         }
     }
 
+    @Test("a resize that moves a cursor to another row clears its pending wrap", arguments: [
+        ("\u{1B}[?1049h\u{1B}[5;1Habcdef", ""),
+        ("\u{1B}[?47h\u{1B}[5;1Habcdef", ""),
+        ("\u{1B}[?1049h\u{1B}[5;1Habcdef\u{1B}7\u{1B}[H", "\u{1B}8"),
+        ("\u{1B}[?47h\u{1B}[5;1Habcdef\u{1B}7\u{1B}[H", "\u{1B}8"),
+    ])
+    func resizeThatMovesTheCursorRowClearsItsPendingWrap(input: String, restore: String) throws {
+        // Intent: a pending wrap stays on the row it was latched on. A row shrink that keeps
+        //   the alternate screen's top rows clamps a cursor or saved slot on a dropped row up
+        //   to the new last row, so its wrap must go: a print there overwrites the last cell.
+        // Why it exists: the live case left the wrap over a blank padding cell and crashed
+        //   state sync (plan/2026-10-02-1848, entry 11).
+        var source = try #require(Terminal(columns: 6, rows: 5))
+        source.feed(Array(input.utf8))
+        source.resize(columns: 6, rows: 3)
+        var replica = try replicate(source)
+        expectObservableState(replica, equals: source, phase: "synchronized")
+
+        let print = Array("\(restore)X".utf8)
+        source.feed(print)
+        replica.feed(print)
+        #expect(source.geometry.cursor == TerminalCursor(row: 2, column: 5, isPendingWrap: true))
+        expectObservableState(replica, equals: source, phase: "printed")
+    }
+
+    @Test("a live alternate screen with a pending wrap on a row a resize drops can be synchronized")
+    func resizedAlternatePendingWrapSynchronizes() async {
+        // Intent: state sync encodes the live cursor after a row shrink clamped it upward.
+        // Why it exists: the clamp kept the pending wrap over a blank padding cell, so the
+        //   encoder's live-cursor precondition failed and every reconnect crashed the app.
+        // Scenario: the entry 11 probe from the review of commits 6-8 (plan/2026-10-02-1848).
+        await #expect(processExitsWith: .success) {
+            guard var source = Terminal(columns: 6, rows: 5) else { return }
+            source.feed(Array("\u{1B}[?1049h\u{1B}[5;1Habcdef".utf8))
+            source.resize(columns: 6, rows: 3)
+            _ = source.stateSynchronization
+        }
+        await #expect(processExitsWith: .success) {
+            guard var source = Terminal(columns: 6, rows: 5) else { return }
+            source.feed(Array("\u{1B}[?47h\u{1B}[5;1Habcdef".utf8))
+            source.resize(columns: 6, rows: 3)
+            _ = source.stateSynchronization
+        }
+    }
+
     @Test("a saved pending wrap over a cell blanked since can be synchronized")
     func savedPendingWrapOverBlankedCellSynchronizes() async {
         // Intent: state sync encodes a saved slot whose pending wrap no longer has the printed
