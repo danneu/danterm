@@ -149,9 +149,11 @@ primary history is not in the stream.
   `rowStructure`, it also serves `scrollbackRow(at:)`, which reads history rows on either
   screen and must keep the severed seam on the alt screen
   (`TerminalRetainedRowReadPathTests`, `TerminalStateSynchronizationTests` pin it).
-- `absoluteViewportTopRow` and the damage snapshot's `absoluteTopRow` still add
-  `evictedRowCount`. Their values do not change on either screen, so the sampler jump stays
-  exactly as OOS3 and FU1 describe.
+- C1 left `absoluteViewportTopRow` and the damage snapshot's `absoluteTopRow` adding
+  `evictedRowCount`, and wrongly claimed that kept their values unchanged on both screens.
+  On the alt screen, a primary eviction or `CSI 3 J` still moved them, which the C2 review
+  caught. C4 bases both on `activeStream.origin`, so the alt-screen value is fixed at the
+  constant origin plus a top row of zero.
 - Search keeps `evictedRowCount`: it is off on the alt screen, so its origin is always the
   primary one. The width-change anchor restatement keeps it too, because it runs only with the
   primary screen installed, and an alt-screen resize clears inspection state first.
@@ -178,6 +180,18 @@ primary history is not in the stream.
   address the alternate grid alone, while full-history inspection keeps primary history
   before it. Cite this plan. Guards against someone "fixing" selectAll to match
   fullHistoryText again.
+- [ ] FU3. A width-changing resize reflows primary history and renumbers every row, but
+  keeps the same viewport numbering, so `rowsAdvanced` reports e.g. 150 lines for one
+  narrowing resize (probe: 20-col pane, 50 long lines, resize to 5 cols) and the sampler
+  inflates h91plus. Start a new numbering in `Terminal.swift#resize` when the column count
+  changes; height-only resizes may keep it. Add a test. Predates C2; same bug class.
+- [ ] FU4. Make "no consumer can subtract across numberings" true by construction: make
+  `Terminal.absoluteViewportTopRow` and `TerminalViewportPosition.absoluteTopRow` internal
+  (TerminalCore tests use `@testable import`), keep `rowsAdvanced(since:)` as the only
+  public read, give the UI-test double a public way to build a position, and fix the stale
+  `absoluteViewportTopRow` doc ("read scrolled lines as a plain delta", "A hard reset
+  restarts it"). Optionally extend `scripts/tests/terminal-backend-boundary-lint_test.sh`
+  to cover the sampler and `TerminalLinkURL` allowlist entries.
 
 ## Out of scope findings
 
@@ -191,3 +205,4 @@ primary history is not in the stream.
 - [x] C1. fix(terminal): keep primary history out of the alternate screen's active stream
 - [x] C2. fix(terminal): reset the delivery sampler's top-row baseline on a screen switch (FU1, OOS3)
 - [x] C3. docs(terminal): record that alternate-screen selection addresses the alternate grid alone (FU2)
+- [x] C4. fix(terminal): anchor the alternate screen's viewport position to its stream origin — `Terminal.swift#absoluteViewportTopRow` and the damage snapshot's `absoluteTopRow` add `evictedRowCount`, so a primary eviction or `CSI 3 J` while the alt screen is active moves the position within one numbering (probe: 50 history lines, `ESC[?1049h`, `ESC[3J` → `rowsAdvanced` = 49; sampler counts 49 lines; snapshot forces a spurious full repaint). Compute both as `activeStream.origin + scrollProjection.topRow` (static `stream.origin` in the snapshot) and add an alt-screen `CSI 3 J` case to the viewport-position test. Also revisit the C1 implementation note that says these values stay unchanged on both screens.

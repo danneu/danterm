@@ -199,6 +199,28 @@ struct TerminalViewportTests {
         #expect(terminal.viewportPosition.rowsAdvanced(since: primary) == nil)
     }
 
+    @Test("clearing primary history under the alternate screen moves no alternate position")
+    func alternateViewportPositionIgnoresPrimaryHistoryClear() throws {
+        // Intent: on the alternate screen, `CSI 3 J` neither moves the viewport position
+        //   nor repaints the whole alternate grid.
+        // Why it exists: the position and the damage snapshot's top row added the primary
+        //   eviction count, so clearing 49 history rows read as 49 scrolled lines and forced
+        //   a full repaint of a screen whose cells did not change.
+        // Scenario: a shell with history opens a full-screen program, which sends `CSI 3 J`.
+        var terminal = try #require(Terminal(columns: 4, rows: 2))
+        for index in 0..<50 {
+            terminal.feed(Array("\(index)\r\n".utf8))
+        }
+        terminal.feed(Array("\u{1B}[?1049h".utf8))
+        let before = terminal.viewportPosition
+        _ = terminal.drainDamage()
+
+        terminal.feed(Array("\u{1B}[3J".utf8))
+        #expect(terminal.scrollbackRowCount == 0)
+        #expect(terminal.viewportPosition.rowsAdvanced(since: before) == 0)
+        #expect(terminal.drainDamage() == .none)
+    }
+
     @Test("history wipe returns a displaced browsing viewport to live-bottom follow")
     func historyWipeRestoresBottomFollow() throws {
         // Intent: a history wipe that destroys the browse anchor resumes live-bottom follow.

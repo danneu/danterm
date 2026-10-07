@@ -820,11 +820,12 @@ public struct Terminal: Equatable, Sendable {
         var selection: TerminalTextRange?
         var hoveredLinkRange: TerminalTextRange?
         var hoveredLinkRevision: UInt64
-        /// Eviction-corrected top row, not `scrollProjection.topRow`: at the
+        /// Absolute top row in the active stream, not `scrollProjection.topRow`: at the
         /// history budget an append and the arena eviction cancel in the
         /// retained-relative value while the content still translates
         /// (`research/33/F19`), and the guard below must see the same advance in
-        /// both regimes to match it against `scrollShiftAccountedAdvance`.
+        /// both regimes to match it against `scrollShiftAccountedAdvance`. On the
+        /// alternate screen the origin is fixed, so a primary history change is no move.
         var absoluteTopRow: Int
         /// `Terminal.scrollShiftAccountedAdvance` at capture time, so the diff
         /// can subtract the viewport advance a recorded shift already describes.
@@ -1968,7 +1969,7 @@ public struct Terminal: Equatable, Sendable {
             selection: selectionRange,
             hoveredLinkRange: hoveredLinkState.flatMap { publicRange($0.range) },
             hoveredLinkRevision: hoveredLinkRevisionCounter.value,
-            absoluteTopRow: evictedRowCount + projection.topRow,
+            absoluteTopRow: stream.origin + projection.topRow,
             scrollShiftAdvance: scrollShiftAccountedAdvance.value,
             isFollowing: projection.isFollowing,
             isAlternateScreenActive: isAlternateScreenActive,
@@ -3256,13 +3257,14 @@ public struct Terminal: Equatable, Sendable {
         )
     }
 
-    /// The stream row at the top of the local window in absolute, eviction-corrected
-    /// coordinates -- the space text anchors pin. Unlike `scrollProjection.topRow`, which is
-    /// retained-relative and plateaus once history eviction begins, this stays monotone while
-    /// the viewport follows live output, so a delivery-rate sampler can read scrolled lines
-    /// as a plain delta. A hard reset restarts it, like the eviction counter it builds on.
+    /// The stream row at the top of the local window in absolute coordinates -- the space
+    /// text anchors pin, offset by the active stream's origin. Unlike
+    /// `scrollProjection.topRow`, which is retained-relative and plateaus once history
+    /// eviction begins, this stays monotone while the primary viewport follows live output.
+    /// On the alternate screen the origin is fixed, so a primary eviction or `CSI 3 J` does
+    /// not move it. It is comparable only within one numbering; see `viewportPosition`.
     public var absoluteViewportTopRow: Int {
-        evictedRowCount + scrollProjection.topRow
+        activeStream.origin + scrollProjection.topRow
     }
 
     /// `absoluteViewportTopRow` together with the numbering it counts in, so a consumer that
