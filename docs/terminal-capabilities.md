@@ -187,13 +187,13 @@ cell.
 | `soft` | yes | `content` | The line continues. A print reached the margin. |
 | `stale` | yes | `erase` | An erase wrote the margin after the wrap, so the claim no longer counts as a line break. |
 | `hard-erased` | no | `erase` | The line ends, and an erase wrote the margin. A saved pending wrap restored over that cell does not make the row continue. |
-| `wide` | yes | `wideWrap` | The line continues because a wide character did not fit. The margin shows a spacer head derived from the wide head on the next row. |
-| `hard-wide` | no | `wideWrap` | As `wide`, with the claim removed. The provenance stays until something reclaims the wrap. |
+| `wide` | yes | `wideWrap` | The line continues because a wide character did not fit. The margin shows a spacer head derived from the wide head on the next row. Applies only over a blank margin cell. |
+| `hard-wide` | no | `wideWrap` | As `wide`, with the claim removed. The provenance stays until something reclaims the wrap. Applies only over a blank margin cell. |
 
 The encoder sends one value for every pair of claim and provenance, so a row
 state never loses part of its row. It sends `mark` and `wrap` once per painted
-row, and again for the cursor's row at the end, where they overwrite what the
-paint left. It sends `pending-wrap=1` when the source's cursor holds a pending
+row, and again for the cursor's row at the end. That last state undoes the mark
+that the semantic replay (`133;P` and its kin) stamps on the cursor's row. It sends `pending-wrap=1` when the source's cursor holds a pending
 wrap that a print could not latch without changing the cell under it
 (`TerminalStateSynchronizationEncoder.swift#appendLivePendingWrap`). The paint
 also uses it to reach the row after a soft-wrapped row whose cells stop short

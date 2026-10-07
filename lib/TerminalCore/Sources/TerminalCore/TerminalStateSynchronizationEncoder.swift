@@ -680,7 +680,9 @@ struct TerminalStateSynchronizationEncoder {
             var firstColumn = 0
             // The replica's cursor sits latched at the last column of the row before, so only
             // a print reaches this row and keeps that row's wrap claim. A cursor move would
-            // drop the wrap, and an LF at the bottom margin severs the claim.
+            // drop the wrap, and an LF at the bottom margin severs the claim. That print is a
+            // blank placeholder in the default pen, because a scroll it causes erases the new
+            // row in the pen's background, and the paint skips default padding with CUF.
             var wrapsOnFirstPrint = false
             for rowIndex in rows.indices {
                 let sourceRow = rows[rowIndex].source
@@ -690,9 +692,8 @@ struct TerminalStateSynchronizationEncoder {
                 // latched at the margin only on a two-column screen.
                 var latchedAtMargin = firstColumn > 0 && firstColumn == encoder.columnCount
                 firstColumn = 0
-                if wrapsOnFirstPrint, row.cell(at: 0).kind != .narrow, row.cell(at: 0).kind != .wideHead {
-                    // The row opens without a print, so a blank placeholder takes the wrap,
-                    // and the erase hands its cell back to the row's own paint.
+                if wrapsOnFirstPrint {
+                    // The erase hands the placeholder's cell back to the row's own paint.
                     setStyle(TerminalStyle(), encoder: encoder)
                     append(" \u{8}\u{1B}[X")
                 }
@@ -803,8 +804,9 @@ struct TerminalStateSynchronizationEncoder {
             case .output: "output"
             case .vacated: "vacated"
             }
-            // Every pair of claim and provenance has its own value, because the state is sent
-            // last for the cursor's row and overwrites what the paint left there. The erase
+            // Every pair of claim and provenance has its own value, so a row state never drops
+            // part of its row: it is sent once per painted row and again for the cursor's row,
+            // after the semantic replay, whose `133;P` stamps that row's mark. The erase
             // provenance rides a hard row too: a saved pending wrap restored over that erased
             // last cell marks a wrap claim the erase already withdrew. The wide-wrap provenance
             // is what derives a soft row's spacer head from the wide head after it.

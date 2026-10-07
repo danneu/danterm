@@ -954,6 +954,43 @@ struct TerminalStateSynchronizationTests {
         expectObservableState(replica, equals: source, phase: "printed")
     }
 
+    @Test("state sync reaches the next row with a neutral pen, so a scroll fills no background", arguments: [
+        // A soft-wrapped row that stops short of the margin: the latch path.
+        (6, 1, "\u{1B}[?47habcdef\u{1B}[?47lX\u{1B}[1;1H\u{1B}[44mx\u{1B}[0m"),
+        // A soft-wrapped row that reaches the margin: its own last print wraps.
+        (4, 1, "abcde\u{1B}[1;1H\u{1B}[44mx\u{1B}[0m"),
+        // A row that wraps before a wide head in a colored pen.
+        (3, 1, "ab\u{1B}[44mあ\u{1B}[0m"),
+    ])
+    func synchronizationWrapsIntoTheNextRowWithANeutralPen(columns: Int, rows: Int, input: String) throws {
+        // Intent: the print that carries the replica into the next row of a soft-wrapped line
+        //   uses the default pen, so a scroll it causes fills the new row with no background.
+        // Why it exists: the writer wrapped by printing a cell with that cell's own pen, and a
+        //   scroll at the bottom erased the new row in the pen's background, which the paint's
+        //   CUF over default padding never undid (plan/2026-10-02-1848, entry 22).
+        var source = try #require(Terminal(columns: columns, rows: rows))
+        source.feed(Array(input.utf8))
+        var replica = try replicate(source)
+        expectObservableState(replica, equals: source, phase: "synchronized")
+        #expect(replica.fullHistoryText == source.fullHistoryText)
+
+        let print = Array("Y\r\n\r\n".utf8)
+        source.feed(print)
+        replica.feed(print)
+        expectObservableState(replica, equals: source, phase: "printed")
+    }
+
+    @Test("the wide wrap state applies only over a blank margin cell")
+    func wideWrapStateNeedsABlankMargin() throws {
+        // Intent: `OSC 133;S;wrap=wide` cannot mark a row whose margin holds a printed cell.
+        // Why it exists: the mark made history drop the "d" of `abcd` while a widen kept it,
+        //   a state no print can reach (plan/2026-10-02-1848, entry 22).
+        var terminal = try #require(Terminal(columns: 4, rows: 3))
+        terminal.feed(Array("abcde\u{1B}[1;1H\u{1B}]133;S;wrap=wide\u{7}\u{1B}[3;1H\r\n".utf8))
+        #expect(terminal.scrollbackRowCount == 1)
+        #expect(terminal.fullHistoryText.hasPrefix("abcde"))
+    }
+
     @Test("state sync keeps the spacer head of a row that wrapped before a wide character", arguments: [
         // The live row: the wide print wrapped it, and the cursor went back to it.
         (3, 4, [ScriptStep.feed("ああ\u{1B}[H")]),

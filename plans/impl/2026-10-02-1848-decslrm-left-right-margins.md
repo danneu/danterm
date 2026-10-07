@@ -255,7 +255,8 @@ replanning, which is less than what nvim's full repaint costs today.
 - [x] 19. fix(terminal): a resize never stores a wide tail or spacer head without its wide head
 - [x] 20. docs(terminal): document the private OSC 133;S state-sync keys
 - [x] 21. test(terminal): run PO7, the nvim left-split acceptance check, in a launch slot
-- [ ] 22. perf(terminal): run the deferred PO8 benchmark for entries 2-11 against e381391b and record the verdicts. Measure 8a538a4a, 93894c07, and the final HEAD after entry 11, each against e381391b.
+- [x] 22. fix(terminal): state sync wraps into the next row with a neutral pen, so a scroll fills no background
+- [ ] 23. perf(terminal): run the deferred PO8 benchmark for entries 2-11 against e381391b and record the verdicts. Measure 8a538a4a, 93894c07, and the final HEAD after entry 11, each against e381391b.
 
 ## Implementation notes
 
@@ -543,6 +544,28 @@ replanning, which is less than what nvim's full repaint costs today.
     config and window size were not available. A guess, not checked: its
     highlighting emits more bytes per cell. FU11 reruns the cut-frame half
     under that config.
+- After commit 21, a review of 223e3fee and 3fbae017 added entry 22. The
+  benchmark moved to entry 23 and keeps its text.
+- Commit 22: every wrap into the next row of a soft-wrapped line is now the
+  blank placeholder in the default pen (` \b CSI X`), not only a row that
+  opens without a print. A row that reaches the margin by its own last print
+  latches there and leaves the wrap to that placeholder. The deferred wide
+  head is the one print that still wraps in its own pen, because only a wide
+  character that does not fit makes the replica's wide wrap. A test with a
+  colored wide head after `ab` on 3x1 round-trips, so it is pinned, not
+  changed.
+- Commit 22: the `wrap=wide` gate was small, so it is folded in, not logged
+  as a follow-up. `wide` and `hard-wide` apply only when the cursor row's
+  margin cell is padding, which is what a wide wrap leaves. The replica's
+  own paint always leaves padding there, so state sync is unaffected.
+- Commit 22 corrects commit 3fbae017's body. It said the cursor row's final
+  row state also restores the mark and claim after the saved-cursor replay.
+  The reviewer removed that final state and fuzzed it: mark divergences
+  went from 0 to 3538, and wrap divergences did not change. The saved-cursor
+  replay runs before the paint, so it has nothing to undo. The final state
+  is needed only to undo the mark that the `appendSemanticState` replay
+  (`133;P` and its kin) stamps. The encoder comment and the capability doc
+  now say so.
 
 ### Review findings
 
@@ -757,6 +780,29 @@ Review of dcb43e34 and 64869980 (entries 14-15):
     A blank soft-wrapped history row arrived hard-wrapped.
   - Case 612 differed in retained row count.
 
+Review of 223e3fee and 3fbae017 (entries 16-17):
+
+- Fuzz, 40k cases: 697 divergences at 64869980, 331 at 223e3fee, and 63 at
+  3fbae017.
+- **Entry 22 (major).** The latch path lets the wrapping print's background
+  fill a new row. 223e3fee reached the row after a short soft-wrapped row by
+  printing that cell in its own pen, where it used to send CR LF in the
+  default pen. When that print scrolls at the bottom, the background-color
+  erase fills the new row, and the paint skips the row's default padding
+  with `CSI n C`, so the fill stays.
+  - Repro 1 (new in 223e3fee): 6x1, `CSI ?47h` `abcdef` `CSI ?47l` `X`
+    `CSI 1;1 H` `CSI 44m` `x` `CSI 0m`, then sync. The replica row gains a
+    fill with background 4; the source has none.
+  - Repro 2 (rows that reach the margin; fails on all commits): 4x1,
+    `abcde` `CSI 1;1 H` `CSI 44m` `x` `CSI 0m`.
+  - Ideal fix: the wrapping print always uses a neutral pen.
+- `wrap=wide` is not gated on a blank margin. Repro: 4x3, `abcde`,
+  `CSI 1;1 H`, `OSC 133;S;wrap=wide BEL`, `CSI 3;1 H`, then scroll the row
+  into history. History reads `abc e`, while a widen keeps the "d": a state
+  no print can reach. Folded into entry 22.
+- 3fbae017's body gave a wrong reason for the cursor row's final row state.
+  Corrected in entry 22's notes.
+
 ## Follow Up
 
 - [ ] FU1. (Promoted to entry 21.) Run PO7, the manual acceptance check: in a launched slot, compare a
@@ -806,3 +852,12 @@ Review of dcb43e34 and 64869980 (entries 14-15):
   difference.
 - Any program can send the `133;S` keys and rewrite row state. That is not
   new. It is noted here in case the threat model changes.
+- From the review of 223e3fee and 3fbae017; each also fails at 64869980.
+  The reviewer's probes are in the session scratchpad, `C16Cases.swift`
+  and `c17/.../C17Probes.swift`.
+  - `OSC 133;A`'s fresh line under DECOM and DECLRMM puts the cursor at
+    column 0, left of the margin, while the replica clamps it to column 1.
+    Repro, 4x3: `CSI ?6h`, `CSI ?69h CSI 2;4 s`, `CSI 2;4 r`, `CSI 1;3 H`,
+    `OSC 133;A` (fuzz cases 3023 and 3065).
+  - Fuzz case 30173: history text `abcdああ` against `abcd ああ`.
+  - Fuzz cases 29023 and 32646: fill-style differences.

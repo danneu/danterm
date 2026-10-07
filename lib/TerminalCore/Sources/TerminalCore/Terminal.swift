@@ -2560,10 +2560,12 @@ public struct Terminal: Equatable, Sendable {
             case "hard-erased":
                 screen.rows[screen.cursor.row].isSoftWrapped = false
                 screen.rows[screen.cursor.row].marginProvenance = .erase
-            case "wide":
+            // A wide wrap leaves its margin blank, and the spacer head is derived over that
+            // blank. Over any other cell the provenance would hide what a print left there.
+            case "wide" where screen.rows[screen.cursor.row].cells[columnCount - 1].kind == .padding:
                 screen.rows[screen.cursor.row].isSoftWrapped = true
                 screen.rows[screen.cursor.row].marginProvenance = .wideWrap
-            case "hard-wide":
+            case "hard-wide" where screen.rows[screen.cursor.row].cells[columnCount - 1].kind == .padding:
                 screen.rows[screen.cursor.row].isSoftWrapped = false
                 screen.rows[screen.cursor.row].marginProvenance = .wideWrap
             default:
