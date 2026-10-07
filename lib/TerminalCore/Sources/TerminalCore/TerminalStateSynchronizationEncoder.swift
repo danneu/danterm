@@ -19,8 +19,7 @@ struct TerminalStateSynchronizationEncoder {
         let retainedAlternateScreen: Terminal.ScreenState?
         let screen: Terminal.ScreenState
         let isAlternateScreenActive: Bool
-        let scrollRegion: Range<Int>?
-        let activeScrollRegion: Range<Int>
+        let scrollingRectangle: TerminalScrollingRectangle
         let tabStops: BitSet
         let modes: Terminal.TerminalModes
         let currentStyle: TerminalStyle
@@ -49,8 +48,7 @@ struct TerminalStateSynchronizationEncoder {
     private var primaryScreenState: Terminal.ScreenState { input.primaryScreenState }
     private var screen: Terminal.ScreenState { input.screen }
     private var isAlternateScreenActive: Bool { input.isAlternateScreenActive }
-    private var scrollRegion: Range<Int>? { input.scrollRegion }
-    private var activeScrollRegion: Range<Int> { input.activeScrollRegion }
+    private var scrollingRectangle: TerminalScrollingRectangle { input.scrollingRectangle }
     private var tabStops: BitSet { input.tabStops }
     private var modes: Terminal.TerminalModes { input.modes }
     private var currentStyle: TerminalStyle { input.currentStyle }
@@ -254,8 +252,10 @@ struct TerminalStateSynchronizationEncoder {
             writer.append("\u{1B}H")
         }
 
-        if let scrollRegion {
-            writer.append("\u{1B}[" + TerminalSettingReport.setTopAndBottomMargins(scrollRegion))
+        if scrollingRectangle.rows != 0..<rowCount {
+            writer.append(
+                "\u{1B}[" + TerminalSettingReport.setTopAndBottomMargins(scrollingRectangle.rows)
+            )
         } else {
             writer.append("\u{1B}[r")
         }
@@ -541,7 +541,7 @@ struct TerminalStateSynchronizationEncoder {
     }
 
     private func cursorPosition(row: Int, column: Int, originMode: Bool) -> String {
-        let reportedRow = originMode ? row - activeScrollRegion.lowerBound : row
+        let reportedRow = originMode ? row - scrollingRectangle.rows.lowerBound : row
         return "\u{1B}[\(reportedRow + 1);\(column + 1)H"
     }
 

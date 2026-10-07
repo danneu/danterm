@@ -235,8 +235,9 @@ replanning, which is less than what nvim's full repaint costs today.
 ## Commit progress
 
 - [x] 1. fix(terminal): IL/DL move the cursor to column 1 and ICH/DCH ignore the scroll region's rows, as in xterm
-- [ ] 2. refactor(terminal): replace the row-only scroll region with a full-width scrolling rectangle
+- [x] 2. refactor(terminal): replace the row-only scroll region with a full-width scrolling rectangle
 - [ ] 3. feat(terminal): left/right margins (DECLRMM mode 69, DECSLRM) with reports, row damage, and state sync
+- [ ] 4. perf(terminal): run the deferred PO8 benchmark for entries 2 and 3 against e381391b and record the verdicts
 
 ## Implementation notes
 
@@ -245,3 +246,12 @@ replanning, which is less than what nvim's full repaint costs today.
   home), so its two IL expectations now read column 1 and the manifest's `IL`
   row moves from `adopted` to `adapted`. xterm's `references/xterm/util.c#InsertLine`
   and `#DeleteLine` set the cursor to the left margin, as I4 says.
+- The user deferred PO8's benchmark for entries 2 and 3 to entry 4, because the
+  machine was not idle. Entry 4 is the only entry that may run it, and only
+  after the user confirms the machine is idle.
+- Commit 2: the rectangle lives in `TerminalScrollingRectangle.swift`. Beyond
+  the vertical reads, the reads that are plain substitutions at full width
+  already go through its columns: the ICH/DCH right edge and column guard, the
+  IL/DL column guard and left-margin cursor, and the full-width test for
+  history. The column-limited row move, print, and cursor clipping stay in
+  entry 3, where margins narrower than the screen can test them.

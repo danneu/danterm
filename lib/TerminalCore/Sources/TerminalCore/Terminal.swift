@@ -1484,7 +1484,7 @@ public struct Terminal: Equatable, Sendable {
     private var historyEvictionsObserved = 0
     private var screen: ScreenState
     private var screenOwnership = ScreenOwnership.primaryLive(alternate: nil)
-    private var scrollRegion: Range<Int>?
+    private var scrollingRectangle: TerminalScrollingRectangle
     private var promptRedrawMode = PromptRedrawMode.full
     private var modes = TerminalModes()
     // Terminal-scoped, not per-screen: a raw 1047 switch changes no charset state in any
@@ -1777,8 +1777,7 @@ public struct Terminal: Equatable, Sendable {
             retainedAlternateScreen: retainedAlternateScreenWorthSending,
             screen: screen,
             isAlternateScreenActive: isAlternateScreenActive,
-            scrollRegion: scrollRegion,
-            activeScrollRegion: activeScrollRegion,
+            scrollingRectangle: scrollingRectangle,
             tabStops: tabStops,
             modes: modes,
             currentStyle: currentStyle,
@@ -2239,6 +2238,7 @@ public struct Terminal: Equatable, Sendable {
         }
         columnCount = columns
         rowCount = rows
+        scrollingRectangle = .fullScreen(rowCount: rows, columnCount: columns)
         history = RetainedHistory(store: LogicalLineStore(
             budgetBytes: alignedScrollbackBudget,
             width: columns
@@ -2394,7 +2394,7 @@ public struct Terminal: Equatable, Sendable {
         case Array("m".utf8):
             TerminalSettingReport.selectGraphicRendition(currentStyle)
         case Array("r".utf8):
-            TerminalSettingReport.setTopAndBottomMargins(activeScrollRegion)
+            TerminalSettingReport.setTopAndBottomMargins(scrollingRectangle.rows)
         case Array(" q".utf8):
             TerminalSettingReport.setCursorStyle(
                 shape: modes.cursorShape,
@@ -2677,7 +2677,7 @@ public struct Terminal: Equatable, Sendable {
         // Row deletion and cursor movement are coherent only in one primary-screen
         // scroll region.
         guard isAlternateScreenActive == false,
-              activeScrollRegion.contains(screen.cursor.row)
+              scrollingRectangle.rows.contains(screen.cursor.row)
         else { return }
         var top = topOfStalePromptHeads(above: screen.cursor.row)
         // `.vacated` establishes ownership; emptiness establishes that deletion is free.
@@ -2688,11 +2688,15 @@ public struct Terminal: Equatable, Sendable {
         {
             top -= 1
         }
-        guard top < screen.cursor.row, activeScrollRegion.contains(top) else { return }
+        guard top < screen.cursor.row, scrollingRectangle.rows.contains(top) else { return }
         // Delete instead of re-blanking so the vacated rows do not become a permanent gap.
         // Move the cursor by the same count to preserve relative cursor arithmetic.
         let removed = screen.cursor.row - top
-        moveAndFillRows(in: top..<activeScrollRegion.upperBound, by: -removed, pushesToScrollback: false)
+        moveAndFillRows(
+            in: top..<scrollingRectangle.rows.upperBound,
+            by: -removed,
+            pushesToScrollback: false
+        )
         screen.cursor.row -= removed
     }
 
@@ -3111,7 +3115,7 @@ public struct Terminal: Equatable, Sendable {
         }
 
         let oldColumnCount = columnCount
-        scrollRegion = nil
+        scrollingRectangle = .fullScreen(rowCount: rows, columnCount: columns)
         if columns != oldColumnCount {
             resizeTabStops(from: oldColumnCount, to: columns)
             // A width change refolds history and renumbers every row, so no row number from
@@ -7574,7 +7578,7 @@ public struct Terminal: Equatable, Sendable {
     }
 
     private var positioningRowRange: Range<Int> {
-        modes.isOriginMode ? activeScrollRegion : 0..<rowCount
+        modes.isOriginMode ? scrollingRectangle.rows : 0..<rowCount
     }
 
     private var positioningOriginRow: Int {
@@ -7590,7 +7594,7 @@ public struct Terminal: Equatable, Sendable {
 
     private mutating func moveRelativeVerticalCursor(by delta: Int, column: Int) {
         let row = screen.cursor.row
-        let region = activeScrollRegion
+        let region = scrollingRectangle.rows
         let lowerBound = delta < 0 && row >= region.lowerBound ? region.lowerBound : 0
         let upperBound = delta > 0 && row < region.upperBound ? region.upperBound : rowCount
         screen.cursor.row = min(max(row + delta, lowerBound), upperBound - 1)
@@ -7686,7 +7690,7 @@ public struct Terminal: Equatable, Sendable {
         // bold or reversed. The reset stays narrower than RIS -- the saved cursor, the tab stops,
         // the charsets, and the hyperlink pen all survive.
         modes.isOriginMode = false
-        scrollRegion = nil
+        scrollingRectangle = .fullScreen(rowCount: rowCount, columnCount: columnCount)
         // The fill and the pen carry protection differently, so they are derived apart: the `E`s
         // are ordinary unprotected characters, while DECSCA survives the pen reduction the same
         // way it survives SGR 0.
@@ -8119,7 +8123,7 @@ public struct Terminal: Equatable, Sendable {
     }
 
     private mutating func resetTerminalControlState() {
-        scrollRegion = nil
+        scrollingRectangle = .fullScreen(rowCount: rowCount, columnCount: columnCount)
         modes = TerminalModes()
         charsets = TerminalCharsetState()
         currentStyle = TerminalStyle()
@@ -9419,7 +9423,7 @@ public struct Terminal: Equatable, Sendable {
 
     @discardableResult
     private mutating func advanceToNextRow(preservingWrapClaim: Bool = false) -> Bool {
-        let region = activeScrollRegion
+        let region = scrollingRectangle.rows
         // The advance can be declined outright: a cursor on the last screen row *below* the
         // region's bottom matches neither branch. Restoring a wrap claim then would stamp
         // `rows[cursor.row - 1]` -- a region-interior row the wrap never touched -- so the
@@ -9447,19 +9451,16 @@ public struct Terminal: Equatable, Sendable {
         return advanced
     }
 
-    private var activeScrollRegion: Range<Int> {
-        scrollRegion ?? 0..<rowCount
-    }
-
     // xterm/kitty/Ghostty retain a row scrolled off the top whenever the region is
     // anchored at row 0 and spans the full width, even with a bottom margin set
     // (references/ghostty/src/terminal/Terminal.zig#index). Inline-viewport TUIs (codex's
     // ratatui composer) depend on it: they pin a footer with `CSI 1;N r` and scroll
-    // their transcript out the top expecting it to land in scrollback. We implement
-    // no DECSLRM left/right margins, so full width is trivially true. Applies only
+    // their transcript out the top expecting it to land in scrollback. Applies only
     // to the two upward-scroll paths; mid-screen shuffles still discard.
     private var retainsRowsScrolledOffTop: Bool {
-        activeScrollRegion.lowerBound == 0 && isAlternateScreenActive == false
+        scrollingRectangle.rows.lowerBound == 0
+            && scrollingRectangle.isFullWidth(columnCount: columnCount)
+            && isAlternateScreenActive == false
     }
 
     private mutating func setScrollRegion(top topParameter: UInt16, bottom bottomParameter: UInt16) {
@@ -9474,15 +9475,14 @@ public struct Terminal: Equatable, Sendable {
         // plans/impl/2026-08-05-0954-terminal-engine-improvement-findings.md.
         guard bottom > top else { return }
 
-        let candidate = (top - 1)..<bottom
-        scrollRegion = candidate == 0..<rowCount ? nil : candidate
+        scrollingRectangle.rows = (top - 1)..<bottom
         moveCursor(row: positioningOriginRow, column: 0)
     }
 
     private mutating func scrollUp(amount: Int) {
         clearPendingMotionState()
         moveAndFillRows(
-            in: activeScrollRegion,
+            in: scrollingRectangle.rows,
             by: -amount,
             pushesToScrollback: retainsRowsScrolledOffTop
         )
@@ -9490,15 +9490,17 @@ public struct Terminal: Equatable, Sendable {
 
     private mutating func scrollDown(amount: Int) {
         clearPendingMotionState()
-        moveAndFillRows(in: activeScrollRegion, by: amount, pushesToScrollback: false)
+        moveAndFillRows(in: scrollingRectangle.rows, by: amount, pushesToScrollback: false)
     }
 
-    // ICH and DCH act on the cursor's row wherever it sits: as in xterm and ghostty, the
-    // top and bottom margins do not limit them.
+    // ICH and DCH act on the cursor's row wherever it sits: as in xterm and ghostty, only the
+    // left and right margins limit them, and the top and bottom margins do not.
     private mutating func insertCharacters(amount: Int) {
         clearPendingMotionState()
+        let columns = scrollingRectangle.columns
+        guard columns.contains(screen.cursor.column) else { return }
         moveAndFillCells(
-            in: screen.cursor.column..<columnCount,
+            in: screen.cursor.column..<columns.upperBound,
             row: screen.cursor.row,
             by: amount
         )
@@ -9506,8 +9508,10 @@ public struct Terminal: Equatable, Sendable {
 
     private mutating func deleteCharacters(amount: Int) {
         clearPendingMotionState()
+        let columns = scrollingRectangle.columns
+        guard columns.contains(screen.cursor.column) else { return }
         moveAndFillCells(
-            in: screen.cursor.column..<columnCount,
+            in: screen.cursor.column..<columns.upperBound,
             row: screen.cursor.row,
             by: -amount
         )
@@ -9516,30 +9520,30 @@ public struct Terminal: Equatable, Sendable {
     // An acting IL or DL ends with the cursor on the left margin, as in xterm and ghostty.
     private mutating func insertLines(amount: Int) {
         clearPendingMotionState()
-        let region = activeScrollRegion
-        guard region.contains(screen.cursor.row) else { return }
+        let rectangle = scrollingRectangle
+        guard rectangle.contains(row: screen.cursor.row, column: screen.cursor.column) else { return }
         moveAndFillRows(
-            in: screen.cursor.row..<region.upperBound,
+            in: screen.cursor.row..<rectangle.rows.upperBound,
             by: amount,
             pushesToScrollback: false
         )
-        screen.cursor.column = 0
+        screen.cursor.column = rectangle.columns.lowerBound
     }
 
     private mutating func deleteLines(amount: Int) {
         clearPendingMotionState()
-        let region = activeScrollRegion
-        guard region.contains(screen.cursor.row) else { return }
+        let rectangle = scrollingRectangle
+        guard rectangle.contains(row: screen.cursor.row, column: screen.cursor.column) else { return }
         moveAndFillRows(
-            in: screen.cursor.row..<region.upperBound,
+            in: screen.cursor.row..<rectangle.rows.upperBound,
             by: -amount,
             pushesToScrollback: false
         )
-        screen.cursor.column = 0
+        screen.cursor.column = rectangle.columns.lowerBound
     }
 
     private mutating func reverseIndex() {
-        let region = activeScrollRegion
+        let region = scrollingRectangle.rows
         if screen.cursor.row == region.lowerBound {
             moveAndFillRows(in: region, by: 1, pushesToScrollback: false)
         } else {
