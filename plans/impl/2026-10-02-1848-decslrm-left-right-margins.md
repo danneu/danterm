@@ -258,7 +258,7 @@ replanning, which is less than what nvim's full repaint costs today.
 - [x] 22. fix(terminal): state sync wraps into the next row with a neutral pen, so a scroll fills no background
 - [x] 23. fix(terminal): state sync erases the row a deferred wide head opens in the default pen
 - [x] 24. fix(terminal): both history pull-backs leave the open tail's pending margin as admission does
-- [ ] 25. test(terminal): rerun PO7's cut-frame half with an isolated copy of the user's nvim config
+- [x] 25. test(terminal): rerun PO7's cut-frame half with an isolated copy of the user's nvim config
 - [ ] 26. perf(terminal): run the deferred PO8 benchmark for entries 2-11 against e381391b and record the verdicts. Measure 8a538a4a, 93894c07, and the final HEAD after entry 11, each against e381391b.
 
 ## Implementation notes
@@ -606,6 +606,60 @@ replanning, which is less than what nvim's full repaint costs today.
   and 32 post-sync differences (6 without SGR), matching the reviewer's
   patched run. The entry 23 review's c17 case 3291 still diverges; it is
   logged under `## Out of scope findings`.
+- Commit 25, PO7 cut-frame rerun verdict: **bytes per step drop about 21x.
+  Cut frames do not drop sharply. Without coalescing, neither build cut a
+  frame. When nvim coalesces the 60 events, the count goes from 2 to 1.**
+  - Method. Same as commit 21, with these changes. The baseline is
+    e381391b, built in its own scratchpad worktree. The candidate is
+    883e8e99. The config is a read-only copy of `~/.config/nvim`, with its
+    plugins, tokyonight, lualine, indent-blankline, gitsigns, and
+    treesitter. Every XDG base and `TMPDIR` pointed under the scratchpad.
+    The plugin pack was a symlink to the same Nix store path. Nothing was
+    installed, and nothing was written outside the scratchpad. The left
+    split is the config's own neo-tree (`:Neotree show`, width 30). The
+    file is a copy of `references/ghostty/src/terminal/page.zig`. It is
+    Zig because the config starts no language server for Zig, so no
+    server writes an index outside the scratchpad. The file is also under
+    the config's 200 KB treesitter cutoff. Each run started from
+    `1000Gzt` and sent 60 wheel-down events. Both builds ended on line
+    1180 in every run.
+  - Geometry. The plan does not record the incident's window size, so
+    calibration chose it. Ten paced events on the baseline gave
+    45,233 bytes per step (largest frame 47,732) at 240x70, and 51,239
+    (largest 54,738) at 280x80. 280x80 is the main grid. A paced run at
+    320x90 was a check. Its baseline redraws grew little, to a largest
+    frame of 61,991, so a single-step redraw stays under 64 KB at these
+    sizes.
+  - Results.
+
+    | Grid | Pacing | Bytes/step, base -> cand | Frames, base -> cand | Cut frames, base -> cand | Largest frame, base -> cand |
+    |---|---|---|---|---|---|
+    | 280x80 | paced | 43,612 -> 2,087 | 104 -> 102 | 0 -> 0 | 58,690 -> 5,205 |
+    | 280x80 | burst | 2,669 -> 1,970 | 5 -> 3 | 2 -> 1 | 65,443 -> 65,427 |
+    | 280x80 | batch | 2,669 -> 1,970 | 4 -> 3 | 2 -> 1 | 65,426 -> 65,424 |
+    | 320x90 | paced | 45,549 -> 2,054 | 96 -> 87 | 0 -> 0 | 61,991 -> 8,164 |
+
+  - At this size nvim's redraw takes longer than the gap between the
+    burst runs' `pane input` calls. So burst and batch both coalesced all
+    60 events into about one redraw, and they read the same.
+  - Paced. A step's redraw drops from a whole-window repaint near 64 KB
+    to about 2 KB: a DECSLRM pair, one `CSI 3 M`, and the three exposed
+    rows. The baseline came within 2-6 KB of the limit without crossing
+    it. The candidate kept 8-12 times that much room.
+  - Coalesced. Both builds cut frames. The baseline sent about 160 KB in
+    4-5 frames. The candidate sent about 118 KB in 3 frames, because it
+    replays every event: 60 scrolls plus the rows each one exposes. That
+    is more than the 64 KB buffer holds, so the candidate cut one frame,
+    though no single step comes close to the limit. nvim does not merge
+    scrolls that together pass the window's height. This is the case the
+    plan's Non-goals leave to nvim. It also means a margin scroll cannot
+    remove cuts on its own when nvim reads a large backlog of wheel
+    events at once.
+  - So PO7's cut-frame claim holds only weakly. With per-event redraws,
+    the candidate removes the risk at the source: its largest frame is
+    5-8 KB, against 59-62 KB. With fully coalesced input, the count drops
+    only from 2 to 1. This run did not reproduce the incident's 88 cut
+    frames under either pacing.
 
 ### Review findings
 
