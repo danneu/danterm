@@ -129,32 +129,34 @@ struct TerminalEditingTests {
         expectValidGrid(wrapped)
     }
 
-    @Test("IL and DL clip to the active region, keep the cursor, and never push history")
+    @Test("IL and DL clip to the active region, move the cursor to column 1, and never push history")
     func lineEditingRegionSemantics() throws {
         // Intent: pin line editing to the cursor-through-bottom-margin strip,
-        //   including count clamping and the keep-column deviation.
+        //   including count clamping and the cursor's move to the left edge.
         // Why it exists: IL/DL share vertical scrolling mechanics but must not
-        //   inherit full-screen SU's history push policy.
+        //   inherit full-screen SU's history push policy. xterm and ghostty both
+        //   end an acting IL/DL at the left margin, which is column 1 without
+        //   left/right margins.
         // Scenario: a full-screen editor inserts and deletes rows inside a
-        //   bounded work area while its cursor remains in a nonzero column.
+        //   bounded work area while its cursor sits in a nonzero column.
         var inserted = try labeledTerminal(columns: 3, rows: 4)
         inserted.feed(Array("\u{1B}[2;4r\u{1B}[2;2H\u{1B}[L".utf8))
         #expect(inserted.screenText == "A  \n   \nB  \nC  ")
-        #expect(inserted.geometry.cursor == TerminalCursor(row: 1, column: 1, isPendingWrap: false))
+        #expect(inserted.geometry.cursor == TerminalCursor(row: 1, column: 0, isPendingWrap: false))
         #expect(inserted.scrollbackRowCount == 0)
         expectValidGrid(inserted)
 
         var deleted = try labeledTerminal(columns: 3, rows: 4)
         deleted.feed(Array("\u{1B}[2;4r\u{1B}[2;2H\u{1B}[M".utf8))
         #expect(deleted.screenText == "A  \nC  \nD  \n   ")
-        #expect(deleted.geometry.cursor == TerminalCursor(row: 1, column: 1, isPendingWrap: false))
+        #expect(deleted.geometry.cursor == TerminalCursor(row: 1, column: 0, isPendingWrap: false))
         #expect(deleted.scrollbackRowCount == 0)
         expectValidGrid(deleted)
 
         var clamped = try labeledTerminal(columns: 3, rows: 4)
         clamped.feed(Array("\u{1B}[2;4r\u{1B}[3;2H\u{1B}[99L".utf8))
         #expect(clamped.screenText == "A  \nB  \n   \n   ")
-        #expect(clamped.geometry.cursor == TerminalCursor(row: 2, column: 1, isPendingWrap: false))
+        #expect(clamped.geometry.cursor == TerminalCursor(row: 2, column: 0, isPendingWrap: false))
         expectValidGrid(clamped)
 
         var fullDelete = try labeledTerminal(columns: 3, rows: 3)
@@ -164,9 +166,9 @@ struct TerminalEditingTests {
         expectValidGrid(fullDelete)
     }
 
-    @Test("edits outside the region preserve grid content for grapheme recovery")
-    func editingOutsideRegionGuard() throws {
-        for sequence in ["\u{1B}[@", "\u{1B}[P", "\u{1B}[L", "\u{1B}[M"] {
+    @Test("IL and DL outside the region preserve grid content for grapheme recovery")
+    func lineEditingOutsideRegionGuard() throws {
+        for sequence in ["\u{1B}[L", "\u{1B}[M"] {
             var terminal = try labeledTerminal(columns: 3, rows: 4)
             terminal.feed(Array("\u{1B}[2;3r\u{1B}[1;1HA\u{200D}".utf8))
             terminal.feed(Array("\(sequence)\u{0301}".utf8))
@@ -176,6 +178,33 @@ struct TerminalEditingTests {
             ])
             #expect(terminal.geometry.cursor == TerminalCursor(row: 0, column: 1, isPendingWrap: false))
             expectValidGrid(terminal)
+        }
+    }
+
+    @Test("ICH and DCH edit the cursor's row even outside the region's rows")
+    func characterEditingIgnoresRegionRows() throws {
+        // Intent: ICH and DCH act on the cursor's row wherever it sits relative
+        //   to the top and bottom margins, and leave every other row alone.
+        // Why it exists: xterm and ghostty limit ICH and DCH only by the left and
+        //   right margins. A row guard would make a TUI's in-line edit vanish on
+        //   a status line outside its scroll region.
+        // Scenario: a status line above and below a bounded work area is edited.
+        for row in [1, 4] {
+            var inserted = try labeledTerminal(columns: 3, rows: 4)
+            inserted.feed(Array("\u{1B}[2;3r\u{1B}[\(row);1H\u{1B}[@".utf8))
+            var expectedRows = ["A  ", "B  ", "C  ", "D  "]
+            expectedRows[row - 1] = " " + expectedRows[row - 1].prefix(2)
+            #expect(inserted.screenText == expectedRows.joined(separator: "\n"))
+            #expect(inserted.geometry.cursor == TerminalCursor(row: row - 1, column: 0, isPendingWrap: false))
+            expectValidGrid(inserted)
+
+            var deleted = try labeledTerminal(columns: 3, rows: 4)
+            deleted.feed(Array("\u{1B}[2;3r\u{1B}[\(row);1H\u{1B}[P".utf8))
+            expectedRows = ["A  ", "B  ", "C  ", "D  "]
+            expectedRows[row - 1] = "   "
+            #expect(deleted.screenText == expectedRows.joined(separator: "\n"))
+            #expect(deleted.geometry.cursor == TerminalCursor(row: row - 1, column: 0, isPendingWrap: false))
+            expectValidGrid(deleted)
         }
     }
 
@@ -232,7 +261,9 @@ struct TerminalEditingTests {
 
         var combining = try #require(Terminal(columns: 4, rows: 2))
         combining.feed(Array("\u{1B}[2;1HB\u{1B}[1;1HA\u{200D}\u{1B}[M\u{0301}".utf8))
-        #expect(combining.cell(row: 0, column: 0)?.scalars == ["B", "\u{0301}"])
+        // DL leaves the cursor in the first column, so the mark has no cell to its left to join.
+        // An open attachment that survived DL would join it to the cell at (0, 0).
+        #expect(combining.cell(row: 0, column: 0)?.scalars == ["B"])
         expectValidGrid(combining)
     }
 

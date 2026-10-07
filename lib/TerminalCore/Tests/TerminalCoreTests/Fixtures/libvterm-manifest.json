@@ -301,8 +301,8 @@
         },
         {
           "name": "IL",
-          "disposition": "adopted",
-          "rationale": "edit-lines.json replays default and counted insertion and pins the upstream TODO's keep-column behavior."
+          "disposition": "adapted",
+          "rationale": "edit-lines.json replays default and counted insertion but moves the cursor to the left margin as xterm and ghostty do, where libvterm keeps the column (its own TODO notes ECMA-48 line home)."
         },
         {
           "name": "IL with DECSTBM",

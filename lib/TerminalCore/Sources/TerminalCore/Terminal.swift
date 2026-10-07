@@ -9493,9 +9493,10 @@ public struct Terminal: Equatable, Sendable {
         moveAndFillRows(in: activeScrollRegion, by: amount, pushesToScrollback: false)
     }
 
+    // ICH and DCH act on the cursor's row wherever it sits: as in xterm and ghostty, the
+    // top and bottom margins do not limit them.
     private mutating func insertCharacters(amount: Int) {
         clearPendingMotionState()
-        guard activeScrollRegion.contains(screen.cursor.row) else { return }
         moveAndFillCells(
             in: screen.cursor.column..<columnCount,
             row: screen.cursor.row,
@@ -9505,7 +9506,6 @@ public struct Terminal: Equatable, Sendable {
 
     private mutating func deleteCharacters(amount: Int) {
         clearPendingMotionState()
-        guard activeScrollRegion.contains(screen.cursor.row) else { return }
         moveAndFillCells(
             in: screen.cursor.column..<columnCount,
             row: screen.cursor.row,
@@ -9513,6 +9513,7 @@ public struct Terminal: Equatable, Sendable {
         )
     }
 
+    // An acting IL or DL ends with the cursor on the left margin, as in xterm and ghostty.
     private mutating func insertLines(amount: Int) {
         clearPendingMotionState()
         let region = activeScrollRegion
@@ -9522,6 +9523,7 @@ public struct Terminal: Equatable, Sendable {
             by: amount,
             pushesToScrollback: false
         )
+        screen.cursor.column = 0
     }
 
     private mutating func deleteLines(amount: Int) {
@@ -9533,6 +9535,7 @@ public struct Terminal: Equatable, Sendable {
             by: -amount,
             pushesToScrollback: false
         )
+        screen.cursor.column = 0
     }
 
     private mutating func reverseIndex() {

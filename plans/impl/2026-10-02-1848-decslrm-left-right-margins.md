@@ -1,0 +1,247 @@
+# Left/right margins: DECLRMM (mode 69) and DECSLRM
+
+## Problem
+
+The engine has top/bottom margins (DECSTBM) but no left/right margins. As a
+result, nvim cannot scroll a window narrower than the terminal. For example,
+an editor window beside a 30-column file tree is repainted cell by cell on
+every scroll step.
+
+With truecolor highlighting, a repaint of a wide window is larger than nvim's
+64 KB output buffer. nvim flushes a full buffer in the middle of a redraw and
+wraps each flush in its own synchronized-output pair (mode 2026). DanTerm
+correctly presents the first, half-drawn frame. The user sees text vanish and
+`{`/`}` pile up during fast touchpad scrolling. The screen settles when the
+inertia stops.
+
+Evidence and premises, read from the sources:
+
+- A replay of the user's tape through `TerminalCore` shows a garbled screen
+  only after frames cut at the 64 KB buffer limit. The engine applies every
+  frame faithfully.
+- The redraws that overflow come from the missing margins. The captured tape
+  holds 7.9 MB of nvim output. It contains no DECSTBM and no IL, DL, SU or
+  SD. Of 39,674 cursor positionings, all but 148 land at column 32 or
+  further right, which is the editor window beside the tree. All 88
+  synchronized frames cut at the buffer limit (65,4xx bytes each) are
+  row-by-row repaints of that window.
+- nvim scrolls a window with IL/DL inside a margin rectangle only if two
+  things hold: the terminal reports mode 69 as recognized (DECRQM reply 1 or
+  2), and it can set left/right margins (smglr). See nvim v0.12.4 `tui.c`
+  lines 231-268 and 1468.
+- DanTerm sets `TERM=xterm-256color`
+  (`lib/TerminalPTY/Sources/TerminalPaneSession/TerminalPaneLaunch.swift:114`).
+  For that terminal, nvim supplies smglr itself (`tui.c:2146`). The xterm
+  terminfo entry also declares it. So a DECRQM answer for mode 69 is the only
+  missing switch.
+- xterm, ghostty, wezterm, vte, iTerm2 and libvterm implement left/right
+  margins. kitty, alacritty and foot do not.
+
+## Decision
+
+Implement DECLRMM and DECSLRM fully, with xterm as the authority for
+behavior. Where xterm and ghostty disagree, take xterm, except for the one
+case named in I6.
+
+The engine stores one scrolling rectangle, with top, bottom, left and right
+edges. It replaces today's row-only scroll region. Every operation that the
+margins limit reads that rectangle. A full-width region is the rectangle's
+default value, not a separate code path that an operation can forget to
+clip. This is the structure in which a missing horizontal clip cannot happen.
+
+Behavioral scope:
+
+- `CSI ? 69 h/l` sets and resets DECLRMM.
+- `CSI Pl ; Pr s` is DECSLRM while mode 69 is set. While mode 69 is reset,
+  a bare `CSI s` saves the cursor (SCOSC) and `CSI s` with parameters does
+  nothing.
+- These honor the rectangle: LF, IND, NEL, RI, SU, SD, IL, DL, printing
+  with autowrap on every print path (the per-cluster path and each bulk run
+  path), CR, CNL and CPL (which end with a CR, as in xterm), BS/CUB, HT,
+  CUF, and origin mode (CUP, HPA, VPA, CPR and DECRC
+  under DECOM).
+- ICH and DCH honor only the left and right margins, on the cursor's row,
+  as in xterm and ghostty. The top and bottom margins do not limit them.
+  This changes today's behavior: today ICH and DCH do nothing on a row
+  outside the scroll region.
+- These ignore the rectangle, as in xterm and ghostty: ECH, EL and ED.
+- DECRQM answers for mode 69, and DECRQSS answers for `s`. The same commit
+  updates the two live contracts that deny this today:
+  `docs/terminal-capabilities.md` (the DECRQSS settings list and its
+  DECSLRM exclusion) and decision I5 in
+  `docs/design/2026-08-06-swift-terminal-engine.md`.
+- The terminal-state synchronization encoder reproduces mode 69 and the
+  margins.
+
+Rendering decision: a scroll that is narrower than the screen records damage
+for every row it touches. Only full-width scrolls keep the existing row-shift
+damage. Retained planner rows are whole rows, so a row shift cannot express
+a rectangle move. The cost per scroll is at most one region of row
+replanning, which is less than what nvim's full repaint costs today.
+
+## Invariants
+
+- **I1 One rectangle.** While mode 69 is reset, the left and right margins
+  are the screen edges. Reset of mode 69, DECSTR, RIS, DECALN and a resize
+  all restore full-width margins. DECSTR and RIS also reset mode 69. DECALN
+  leaves it set. Mode 69 off does not move the cursor, and
+  turning it on again does not bring back earlier margins. DECSC does not
+  save the margins. Alternate-screen switches do not change them.
+- **I2 DECSLRM parse.** A left of 0 means 1. A right of 0, a right that is
+  omitted, or a right past the screen edge means the screen edge. If left is
+  not less than right, the sequence does nothing: the margins and the cursor
+  stay. A valid DECSLRM homes the cursor, relative to the origin when DECOM
+  is set.
+- **I3 Cells outside the edited area never change.** A scroll, IL or DL
+  changes only cells inside the rectangle. ICH and DCH change only cells on
+  the cursor's row between the left and right margins. One exception: when
+  an operation cuts a wide character at the edge of its area, the half
+  outside the area becomes blank with the half inside (I5), as xterm's
+  `CopyCells` does. No other outside cell changes.
+- **I4 Cursor outside the margins.** IL, DL, ICH and DCH do nothing when the
+  cursor column is outside the left/right margins. IL and DL also do
+  nothing when the cursor row is outside the top/bottom margins; ICH and
+  DCH act on any row. When IL and DL act, they
+  move the cursor to the left margin. That matches xterm and ghostty.
+  Without margins it means column 1, which changes today's behavior: today
+  IL and DL leave the column alone. LF/IND at the bottom
+  margin and RI at the top margin scroll only when the cursor column is
+  inside the margins. SU and SD scroll the rectangle wherever the cursor is.
+- **I5 Cell content survives a move.** A rectangle move keeps every cell's
+  scalars, multi-scalar grapheme clusters included, and its style and
+  hyperlink. A wide character cut by a margin edge becomes blank cells. It
+  never becomes half of a pair.
+- **I6 Logical lines.** An autowrap marks its row soft-wrapped only when the
+  rectangle spans the full width. Any other wrap moves the cursor to the left
+  margin of the next row and marks nothing. A scroll narrower than the
+  screen keeps the rows' wrap marks. Reason: the mark tells reflow, copy and
+  history that the row's text continues at column 1 of the next row. That is
+  true only when the wrap goes from the screen edge to column 1. Ghostty
+  also marks a wrap at the screen edge when the left margin is past column
+  1. In that case columns 1 to L-1 of the next row would join text that
+  isn't part of the line, so we do not copy it.
+- **I7 Scrollback.** A row goes to scrollback only from a scroll whose
+  rectangle starts at the top row and spans the full width, as today. A
+  scroll narrower than the screen never adds to history.
+- **I8 Presentation.** After any rectangle operation, the presented frame
+  equals a frame planned from scratch. Selection, search and links over the
+  changed rows stay consistent with the grid.
+- **I9 Reports.** DECRQM for mode 69 answers set (1) or reset (2). DECRQSS
+  for `s` answers `DCS 1 $ r Pl;Pr s ST`, as xterm does whatever the state
+  of mode 69. A reset mode 69 reports full width.
+- **I10 Synchronization.** Replaying the encoder's output into a new
+  terminal gives the same grid, the same mode 69 state, the same margins,
+  the same live cursor, and the same saved cursor. The margins come into
+  effect after the grid paint, so no painted row wraps at a margin. No
+  replayed cursor state is clamped or clipped by the margins: this covers a
+  saved cursor that lies outside the current rectangle because it was saved
+  before the margins narrowed, the pending wrap, and the cursor row.
+- **I11 All or nothing.** Mode 69 is recognized only in the commit where
+  every operation in scope honors the rectangle. Before that commit, setting
+  mode 69 does nothing and DECRQM answers 0. Reason: programs that trust the
+  xterm-256color `smglr` capability do not ask DECRQM, so a half-honored
+  rectangle would corrupt their screens.
+
+## Proof obligations
+
+- **PO1 (I1, I2, I4, I9).** Port the libvterm margin cases that the manifest
+  now marks `out-of-scope` where libvterm agrees with xterm: scroll,
+  IL/DL/ICH/DCH with margins and outside them, DECRQSS on DECSLRM, and
+  invalid DECSLRM. Mark each case where libvterm departs from xterm as a
+  divergence, with its reason. Those departures are: DECSLRM stored while
+  mode 69 is off, an invalid DECSLRM that resets and homes, LF/RI that
+  ignore the cursor column, and print, CR, BS and HT that ignore the
+  margins. Adapt the wezterm margin tests the same way.
+- **PO2 (I1-I4, I6).** Cover the cursor, print and reset claims that the
+  libvterm corpus does not. Use the ghostty `Terminal.zig` margin tests as
+  the case source, adjusted to xterm where they disagree. ICH and DCH on a
+  row outside the top/bottom margins edit that row up to the right margin,
+  while IL and DL there do nothing; any existing test that pins the old row
+  guard on ICH/DCH changes to this. CR, CNL and CPL land on the left margin
+  when the cursor starts at or right of it, or when DECOM is set. With
+  DECOM reset, a start left of the left margin lands on column 1, as in
+  xterm's `CarriageReturn`. The autowrap proof
+  must reach every print path, including a long ASCII run that crosses the
+  right margin.
+- **PO3 (I3, I5).** A rectangle scroll and an ICH/DCH over a row that holds
+  a multi-scalar cluster, and a wide character across each margin edge,
+  keep the clusters and leave no half pair. Both halves of each cut wide
+  character become blank, and every other cell outside the area is
+  unchanged.
+- **PO4 (I7).** A scroll at the top row that is narrower than the screen
+  adds nothing to history. A full-width scroll still adds to history, as the
+  existing retention tests show.
+- **PO5 (I8).** Run a rectangle scroll with and without a selection
+  active. In both cases the retained frame equals a frame planned from
+  scratch.
+- **PO6 (I10).** Extend the synchronization round-trip tests with mode 69
+  set, margins narrower than the screen, origin mode on, a pending wrap, and
+  a saved cursor. One case saves the cursor with full-width margins, narrows
+  the margins so the saved column is outside them, round-trips, then resets
+  the margins and restores the cursor on both terminals: the cursors match.
+- **PO7 (acceptance, manual).** In a launched slot, run nvim with a
+  30-column left split and scroll the right window quickly. The pane tape
+  shows `CSI ? 69 h`, DECSLRM, and IL/DL. In one session, run a baseline
+  build and the candidate build with the same file, geometry, nvim config
+  and a matched scroll input. Report the scroll-event count of each run
+  next to its bytes per scroll step and its count of synchronized frames
+  cut at the buffer limit. Both measures drop sharply in the candidate at
+  matched scroll counts. The captured tape stays as incident evidence, not
+  as the baseline. A very
+  fast scroll can still send a redraw over 64 KB (see Non-goals), so the
+  claim this plan proves is that cut frames drop, not that they never
+  happen.
+- **PO8 (no throughput regression without margins).** Programs that never
+  set margins must not get slower. After the rectangle refactor, and again
+  after the margins feature, `just benchmark-confirm` against the revision
+  before the refactor reports no workload as `slower`. Record the verdicts
+  in each commit message. An `inconclusive` verdict is reported as such,
+  not as a pass. A `slower` verdict blocks the commit until it is fixed or
+  the user accepts it.
+
+## Non-goals
+
+- **DECIC and DECDC** (`CSI ' }`, `CSI ' ~`). They are separate VT420
+  editing functions. No known program DanTerm hosts uses them, and ghostty
+  does not implement them either.
+- **Full-width redraws over 64 KB.** A full-screen nvim window, a jump, or a
+  resize can still split a synchronized frame. Only nvim can fix that: it
+  should not end a synchronized update on a buffer-full flush. That is a
+  separate nvim issue or PR, and this plan does not replace it.
+- Rectangle editing (DECCRA, DECFRA, DECERA, DECSERA).
+
+## Accepted risks
+
+- **AR1** A rectangle scroll replans every row it touches. Rejected
+  alternative: a rectangle-shaped shift in the damage set. Retained planner
+  rows are whole rows, so a column-limited shift would need segment
+  translation in the planner. Revisit only if a measurement shows rectangle
+  scrolls in a profile.
+
+## Rejected ideas
+
+- **libvterm's margin model.** In libvterm, margins are stored while mode 69
+  is off and come back when it is turned on. Every other reference resets
+  them, and nvim resets them explicitly.
+- **A separate code path for left/right margins next to the row-only
+  region.** Each operation would then need to remember the horizontal clip.
+  The single rectangle (Decision) removes that failure mode.
+
+## Implementation discretion
+
+- How the rectangle move copies cells between rows. The full-width scroll
+  keeps the existing row rotation and row move.
+
+## Commit progress
+
+- [x] 1. fix(terminal): IL/DL move the cursor to column 1 and ICH/DCH ignore the scroll region's rows, as in xterm
+- [ ] 2. refactor(terminal): replace the row-only scroll region with a full-width scrolling rectangle
+- [ ] 3. feat(terminal): left/right margins (DECLRMM mode 69, DECSLRM) with reports, row damage, and state sync
+
+## Implementation notes
+
+- Commit 1: the libvterm `edit-lines.json` fixture pinned the old keep-column
+  IL/DL cursor. libvterm keeps the column (its own TODO notes ECMA-48 line
+  home), so its two IL expectations now read column 1 and the manifest's `IL`
+  row moves from `adopted` to `adapted`. xterm's `references/xterm/util.c#InsertLine`
+  and `#DeleteLine` set the cursor to the left margin, as I4 says.
