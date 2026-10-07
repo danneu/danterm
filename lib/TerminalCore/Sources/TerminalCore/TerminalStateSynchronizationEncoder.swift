@@ -115,6 +115,9 @@ struct TerminalStateSynchronizationEncoder {
     ) -> EncodedStateSynchronization {
         var writer = StateSynchronizationWriter()
         writer.append("\u{1B}c\u{1B}[3J\u{1B}]133;S;redraw=0\u{7}")
+        // Before the paint, because latching a saved pending wrap prints over a cell.
+        appendSavedCursor(primaryScreenState.control.savedCursor, to: &writer)
+        appendPaintStart(to: &writer)
 
         Instrument.synchronizationRetainedRowVisit.record(count: historyRowCount - historyStart)
         let projector = primaryDisplayRows
@@ -161,11 +164,9 @@ struct TerminalStateSynchronizationEncoder {
             // Switch screens first so neutralizing them cannot mutate the reconstructed primary
             // cursor; appendControlState restores the source modes after the rows are in place.
             writer.append(ansiModeSequence(.insert, enabled: false))
-            writer.append(decPrivateModeSequence(.origin, enabled: false))
             writer.append(decPrivateModeSequence(.autoWrap, enabled: true))
-            writer.append("\u{1B}[r")
-            writer.append(decPrivateModeSequence(.leftRightMargins, enabled: false))
-            writer.append("\u{1B}[H")
+            appendSavedCursor(screen.control.savedCursor, to: &writer)
+            appendPaintStart(to: &writer)
             writer.appendRows(synchronizationRows(for: screen.rows), encoder: self)
             // The saved-cursor replay changes live cursor modes, so restore the shared modes.
             // A mode whose set emits a reply already holds its right value from the primary's
@@ -253,10 +254,8 @@ struct TerminalStateSynchronizationEncoder {
             writer.append("\u{1B}H")
         }
 
-        // The saved slot goes first, under its own margins. The source's margins take effect
-        // only after it, and after the grid paint, so no painted row wrapped at them.
-        appendSavedCursor(targetScreen.control.savedCursor, in: targetScreen, to: &writer)
-
+        // The source's margins take effect only after the grid paint, so no painted row wrapped
+        // at them. The screen's saved slot was replayed before that paint.
         if scrollingRectangle.rows != 0..<rowCount {
             writer.append(
                 "\u{1B}[" + TerminalSettingReport.setTopAndBottomMargins(scrollingRectangle.rows)
@@ -300,15 +299,12 @@ struct TerminalStateSynchronizationEncoder {
         writer.append(decPrivateModeSequence(.legacyAlternateScreen, enabled: true))
         // Capture screen-owned state before painting. Replaying a pending saved cursor or prompt
         // state can mutate its current row; the projected row pass then restores every row once.
-        appendSavedCursor(retained.control.savedCursor, in: retained, to: &writer)
+        appendSavedCursor(retained.control.savedCursor, to: &writer)
         appendKittyKeyboardStack(for: retained, to: &writer)
         appendSemanticState(retained, to: &writer)
         writer.append(ansiModeSequence(.insert, enabled: false))
-        writer.append(decPrivateModeSequence(.origin, enabled: false))
         writer.append(decPrivateModeSequence(.autoWrap, enabled: true))
-        writer.append("\u{1B}[r")
-        writer.append(decPrivateModeSequence(.leftRightMargins, enabled: false))
-        writer.append("\u{1B}[H")
+        appendPaintStart(to: &writer)
         writer.appendRows(synchronizationRows(for: retained.rows), encoder: self)
         writer.append(decPrivateModeSequence(.legacyAlternateScreen, enabled: false))
     }
@@ -333,11 +329,16 @@ struct TerminalStateSynchronizationEncoder {
     /// margins in force now: the source may have changed them since the save. So the replay
     /// anchors the rectangle at the top-left corner, where DECOM addressing is absolute and
     /// clamps nothing, and ends it at the slot's column when the slot holds a pending wrap,
-    /// which is the only margin a print can latch it at. The caller sets the source's
-    /// margins afterwards.
+    /// which is the only margin a print can latch it at.
+    ///
+    /// Nor does the flag depend on the cell under it, which an erase or a scroll may have
+    /// blanked since the save; xterm keeps the flag regardless
+    /// (`references/xterm/cursor.c#CursorRestoreFlags`). So a placeholder latches it, and an
+    /// erase removes the placeholder once DECSC has taken the slot. The caller replays the
+    /// slot before it paints that screen's rows, which then overwrite the cell, and calls
+    /// `appendPaintStart` in between.
     private func appendSavedCursor(
         _ saved: Terminal.SavedCursorState,
-        in targetScreen: Terminal.ScreenState,
         to writer: inout StateSynchronizationWriter
     ) {
         writer.append("\u{1B}[r")
@@ -358,20 +359,27 @@ struct TerminalStateSynchronizationEncoder {
             originMode: false
         ))
         if saved.isPendingWrap {
-            appendPendingWrap(
-                at: saved.position,
-                in: targetScreen,
-                originMode: false,
-                columnOrigin: 0,
-                to: &writer
-            )
-            writer.append(styleSequence(saved.style))
+            writer.append(" ")
         }
         writer.append("\u{1B}7")
         // Strictly after the DECSC above: that recapture overwrites the replica's saved slot
         // with its live -- still reset-default -- charset state, so an earlier form would be
         // silently clobbered back to ASCII.
         writer.append("\u{1B}]133;S;charset-saved=\(charsetSynchronizationValue(saved.charsets))\u{7}")
+        if saved.isPendingWrap {
+            // A neutral pen, so the erased cell matches a never-written one.
+            writer.append(styleSequence(TerminalStyle()))
+            writer.append("\u{1B}[X")
+        }
+    }
+
+    /// Undoes what a saved-slot replay leaves in force, so a screen's rows paint from home
+    /// under full-width margins and absolute addressing.
+    private func appendPaintStart(to writer: inout StateSynchronizationWriter) {
+        writer.append(decPrivateModeSequence(.origin, enabled: false))
+        writer.append("\u{1B}[r")
+        writer.append(decPrivateModeSequence(.leftRightMargins, enabled: false))
+        writer.append("\u{1B}[H")
     }
 
     /// Pairs every bare-grid row with its projected cells and source metadata.
@@ -449,6 +457,12 @@ struct TerminalStateSynchronizationEncoder {
         }
     }
 
+    /// Latches the live cursor's pending wrap by reprinting the cell it wrapped after.
+    ///
+    /// The live screen is painted by now, so only that same cell can latch without changing
+    /// the grid. It is always there: every operation that changes the cell under a live pending
+    /// wrap also clears the wrap, and a screen switch clears it on both screens. A saved slot
+    /// has no such guarantee, which is why `appendSavedCursor` latches before the paint.
     private func appendPendingWrap(
         at position: Terminal.CellPosition,
         in targetScreen: Terminal.ScreenState,
@@ -791,9 +805,14 @@ struct TerminalStateSynchronizationEncoder {
             case .output: "output"
             case .vacated: "vacated"
             }
-            let wrap = row.isSoftWrapped
-                ? (row.marginProvenance == .erase ? "stale" : "soft")
-                : "hard"
+            // The erase provenance rides a hard row too: a saved pending wrap restored over that
+            // erased last cell marks a wrap claim the erase already withdrew.
+            let wrap = switch (row.isSoftWrapped, row.marginProvenance == .erase) {
+            case (true, true): "stale"
+            case (true, false): "soft"
+            case (false, true): "hard-erased"
+            case (false, false): "hard"
+            }
             append("\u{1B}]133;S;mark=\(mark);wrap=\(wrap)\u{7}")
         }
     }

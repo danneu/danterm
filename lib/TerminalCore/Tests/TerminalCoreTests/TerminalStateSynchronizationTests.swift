@@ -477,6 +477,27 @@ struct TerminalStateSynchronizationTests {
         expectObservableState(replica, equals: source, phase: "retained saved origin cursor")
     }
 
+    @Test("a saved pending wrap over a blanked cell round-trips", arguments: [
+        "abcdef\u{1B}7\u{1B}[2J",
+        "\u{1B}[3;1Habcdef\u{1B}7\r\n",
+        "\u{1B}[?47habcdef\u{1B}7\u{1B}[?47l\u{1B}[?1049h\u{1B}[?1049l\u{1B}[?47h",
+    ])
+    func savedPendingWrapOverBlankedCellRoundTrips(input: String) throws {
+        // Intent: the replica's saved slot keeps the pending wrap, so a restore and a print
+        //   wrap in both terminals (plan/2026-10-02-1848/I10).
+        // Why it exists: the slot's cell was blanked after the save, so the replica cannot
+        //   latch the wrap by reprinting it.
+        var source = try #require(Terminal(columns: 6, rows: 3))
+        source.feed(Array(input.utf8))
+        var replica = try replicate(source)
+        expectObservableState(replica, equals: source, phase: "synchronized")
+
+        let restore = Array("\u{1B}8X".utf8)
+        source.feed(restore)
+        replica.feed(restore)
+        expectObservableState(replica, equals: source, phase: "restored and printed")
+    }
+
     @Test("a live pending wrap latched at a margin since reset replays")
     func livePendingWrapFromResetMarginsReplays() throws {
         // Intent: the live cursor's pending wrap round-trips when it was latched at a right
@@ -648,21 +669,25 @@ struct TerminalStateSynchronizationTests {
         // Why it exists: the seeded row-shape stream never switched screens or set margins, so
         //   it missed a pending wrap that an inactive screen kept from narrower margins.
         // Scenario: one fixed random stream drives 300 small terminals through prints, cursor
-        //   jumps, modes 47, 1049 and 69, and DECSLRM before their state fences. It enters the
-        //   alternate screen only from the primary, and sends no DECSC, line feed, or wide
-        //   glyph: bugs in those paths are open (plan/2026-10-02-1848, entry 8 and FU6).
+        //   jumps, DECSC/DECRC, line feeds, ED, modes 47, 1049 and 69, and DECSLRM before their
+        //   state fences. It enters the alternate screen only from the primary and prints no
+        //   wide glyph: bugs in those paths are open (plan/2026-10-02-1848/FU6).
         var random = SynchronizationRandom(state: 69)
         func pick(_ count: UInt64) -> UInt64 { (random.next() >> 32) % count }
         for iteration in 0..<300 {
             var source = try #require(Terminal(columns: 6, rows: 3))
             for _ in 0..<20 {
-                let bytes: String = switch pick(12) {
+                let bytes: String = switch pick(16) {
                 case 0, 1: "a"
                 case 2: "bcd"
                 case 3: "\u{1B}[\(pick(3) + 1);\(pick(6) + 1)H"
                 case 4, 5: "\u{1B}[?69h"
                 case 6: "\u{1B}[?69l"
                 case 7, 8: "\u{1B}[\(pick(3) + 1);\(pick(3) + 4)s"
+                case 9, 10: "\u{1B}7"
+                case 11: "\u{1B}8"
+                case 12: "\r\n"
+                case 13: "\u{1B}[2J"
                 default:
                     "\u{1B}[?\(pick(2) == 0 ? "47" : "1049")"
                         + (source.isAlternateScreenActive ? "l" : "h")
@@ -673,7 +698,7 @@ struct TerminalStateSynchronizationTests {
             var replica = try replicate(source)
             expectObservableState(replica, equals: source, phase: "seeded iteration \(iteration)")
             expectSameMarginState(replica, source)
-            let continuation = Array("X\u{1B}[?47l\u{1B}[?1049lY".utf8)
+            let continuation = Array("X\u{1B}[?47l\u{1B}[?1049l\u{1B}8Y".utf8)
             source.feed(continuation)
             replica.feed(continuation)
             expectObservableState(replica, equals: source, phase: "seeded continuation \(iteration)")
@@ -711,6 +736,32 @@ struct TerminalStateSynchronizationTests {
         await #expect(processExitsWith: .success) {
             guard var source = Terminal(columns: 8, rows: 3) else { return }
             source.feed(Array("\u{1B}[?69h\u{1B}[1;4sabcd\u{1B}[?69lX".utf8))
+            _ = source.stateSynchronization
+        }
+    }
+
+    @Test("a saved pending wrap over a cell blanked since can be synchronized")
+    func savedPendingWrapOverBlankedCellSynchronizes() async {
+        // Intent: state sync encodes a saved slot whose pending wrap no longer has the printed
+        //   cell under it.
+        // Why it exists: the encoder latched a saved pending wrap by reprinting that cell, and
+        //   its precondition failed on every reconnect once an erase, a scroll, or a 1049 entry
+        //   had blanked it. xterm keeps the slot's wrap flag whatever happens to the cell
+        //   (`references/xterm/cursor.c#CursorRestoreFlags`).
+        // Scenario: the three entry 8 probes from the review of commit 6c1a3cd3.
+        await #expect(processExitsWith: .success) {
+            guard var source = Terminal(columns: 6, rows: 3) else { return }
+            source.feed(Array("abcdef\u{1B}7\u{1B}[2J".utf8))
+            _ = source.stateSynchronization
+        }
+        await #expect(processExitsWith: .success) {
+            guard var source = Terminal(columns: 6, rows: 3) else { return }
+            source.feed(Array("\u{1B}[3;1Habcdef\u{1B}7\r\n".utf8))
+            _ = source.stateSynchronization
+        }
+        await #expect(processExitsWith: .success) {
+            guard var source = Terminal(columns: 6, rows: 3) else { return }
+            source.feed(Array("\u{1B}[?47habcdef\u{1B}7\u{1B}[?47l\u{1B}[?1049h\u{1B}[?1049l".utf8))
             _ = source.stateSynchronization
         }
     }

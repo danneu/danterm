@@ -92,19 +92,22 @@ struct TerminalViewportRotationTests {
         // The alternate screen this terminal still retains is replayed through mode 47 -- the one
         // switch that neither saves the cursor nor clears a grid -- and strictly before the
         // primary's own reconstruction, which restores every live mode the replay disturbs.
-        let retainedAlternate = "\u{1B}[0m\u{1B}[?47h\u{1B}[r\u{1B}[?69l"
+        // Each screen's DECSC slot is replayed before its rows paint, then the paint starts from
+        // home under full-width margins and absolute addressing.
+        let savedSlot = "\u{1B}[r\u{1B}[?69l"
             + "\u{1B}[?6l\u{1B}[?25h\u{1B}[2 q\u{1B}[0;59m\u{1B}[0\"q\u{1B}[1;1H\u{1B}7"
-            + "\u{1B}]133;S;charset-saved=BBBB,0,none\u{7}\u{1B}[<u\u{1B}]133;D\u{7}"
-            + "\u{1B}[4l\u{1B}[?6l\u{1B}[?7h\u{1B}[r\u{1B}[?69l\u{1B}[H"
+            + "\u{1B}]133;S;charset-saved=BBBB,0,none\u{7}"
+        let paintStart = "\u{1B}[?6l\u{1B}[r\u{1B}[?69l\u{1B}[H"
+        let retainedAlternate = "\u{1B}[0m\u{1B}[?47h" + savedSlot
+            + "\u{1B}[<u\u{1B}]133;D\u{7}\u{1B}[4l\u{1B}[?7h" + paintStart
             + synchronizedRow + "\u{1B}[0;59m\u{1B}[0\"q\r\n"
             + ["", "", "", "Z", ""].map { $0 + synchronizedRow }.joined(separator: "\r\n")
             + "\u{1B}[?47l"
-        let expectedSynchronization = "\u{1B}c\u{1B}[3J\u{1B}]133;S;redraw=0\u{7}\u{1B}[0;59m\u{1B}[0\"q"
+        let expectedSynchronization = "\u{1B}c\u{1B}[3J\u{1B}]133;S;redraw=0\u{7}"
+            + savedSlot + paintStart + "\u{1B}[0;59m\u{1B}[0\"q"
             + synchronizedRows
             + retainedAlternate
-            + "\u{1B}[3g\u{1B}[1;1H\u{1B}H\u{1B}[r\u{1B}[?69l\u{1B}[?6l\u{1B}[?25h\u{1B}[2 q"
-            + "\u{1B}[0;59m\u{1B}[0\"q\u{1B}[1;1H\u{1B}7"
-            + "\u{1B}]133;S;charset-saved=BBBB,0,none\u{7}\u{1B}[r\u{1B}[?69l"
+            + "\u{1B}[3g\u{1B}[1;1H\u{1B}H\u{1B}[r\u{1B}[?69l"
             + "\u{1B}[4l\u{1B}[20l\u{1B}>"
             + "\u{1B}[?1l\u{1B}[?6l\u{1B}[?7h\u{1B}[?12l\u{1B}[?25h\u{1B}[?69l\u{1B}[?1000l"
             + "\u{1B}[?1002l\u{1B}[?1003l\u{1B}[?1004l\u{1B}[?1006l\u{1B}[?1007h\u{1B}[?2004l"

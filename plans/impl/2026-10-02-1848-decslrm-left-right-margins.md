@@ -241,7 +241,7 @@ replanning, which is less than what nvim's full repaint costs today.
 - [x] 5. fix(terminal): a narrow scroll that reaches the last column keeps the moved cell on a wide-wrapped row
 - [x] 6. fix(terminal): an inactive screen never holds a pending wrap, so state sync cannot trip its precondition
 - [x] 7. fix(terminal): a row is marked soft-wrapped only when the wrap happens at the last screen column
-- [ ] 8. fix(terminal): state sync replays a saved pending wrap without needing the cell that reached the margin
+- [x] 8. fix(terminal): state sync replays a saved pending wrap without needing the cell that reached the margin
 - [ ] 9. perf(terminal): run the deferred PO8 benchmark for entries 2-8 against e381391b and record the verdicts. Measure 8a538a4a, 93894c07, and the final HEAD after entry 8, each against e381391b.
 
 ## Implementation notes
@@ -316,6 +316,19 @@ replanning, which is less than what nvim's full repaint costs today.
   The column records where the pending wrap was latched, while the margins at
   wrap time may have reset since. The seeded test now resets mode 69 too. It
   fails on the soft-wrap precondition without this fix and passes with it.
+- Commit 8: the encoder replays each screen's saved slot before it paints that
+  screen's rows. A placeholder space latches the slot's pending wrap. DECSC
+  takes the slot, and ECH erases the placeholder. The paint then lays the
+  real cells over it. So a saved slot needs no backing cell, and the
+  precondition now guards only the live cursor. There it is a real invariant:
+  every operation that changes the cell under a live pending wrap also clears
+  the wrap (probed: EL, ED, ECH, ICH, DCH, SU, SD, IND, RI). A round-trip test
+  then showed one more gap. The row state did not carry erase provenance on a
+  hard-wrapped row. A restored saved wrap over that erased cell marks a claim
+  the erase already withdrew, so the replica must know the provenance too.
+  The row state now has a `hard-erased` value. The seeded test now also sends
+  DECSC, DECRC, line feeds and ED. It fails on the old precondition without
+  this fix and passes with it.
 
 ### Review findings
 

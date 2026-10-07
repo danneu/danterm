@@ -2554,6 +2554,9 @@ public struct Terminal: Equatable, Sendable {
             case "stale":
                 screen.rows[screen.cursor.row].isSoftWrapped = true
                 screen.rows[screen.cursor.row].marginProvenance = .erase
+            case "hard-erased":
+                screen.rows[screen.cursor.row].isSoftWrapped = false
+                screen.rows[screen.cursor.row].marginProvenance = .erase
             default:
                 break
             }
