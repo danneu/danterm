@@ -318,9 +318,9 @@ public struct TerminalScrollProjection: Equatable, Sendable {
 /// window moved between two samples without ever subtracting rows that count in different
 /// numberings.
 ///
-/// A screen switch and a hard reset each start a new numbering: the primary and alternate
-/// screens count their rows from different origins, and a hard reset restarts the eviction
-/// count. `rowsAdvanced(since:)` refuses to compare across that boundary, which is what keeps
+/// A screen switch, a hard reset, and a width change each start a new numbering: the primary
+/// and alternate screens count their rows from different origins, a hard reset restarts the
+/// eviction count, and a width change refolds history into a different number of rows. `rowsAdvanced(since:)` refuses to compare across that boundary, which is what keeps
 /// a switch from reading as a whole history of scrolled lines.
 public struct TerminalViewportPosition: Equatable, Sendable {
     /// Opaque identity of the row numbering `absoluteTopRow` counts in.

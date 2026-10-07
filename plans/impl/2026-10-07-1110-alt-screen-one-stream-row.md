@@ -166,6 +166,12 @@ primary history is not in the stream.
   A sampler-side baseline reset keyed to `isAlternateScreenActive` was rejected. It would
   miss a hard reset and an exit followed by a re-entry between two publishes, and every new
   consumer of the absolute row would have to repeat it.
+- C5 starts a new numbering in `Terminal.swift#resize` when the column count changes, on
+  either screen. A width change refolds primary history, so every row number changes. A
+  height change keeps each row's absolute stream position, so it keeps the numbering. The
+  bump sits in `resize` rather than in `resizeWidth`, because on the alternate screen the
+  alternate grid's rectangle resize is also a width change, and `resize` is the one place
+  that sees both screens.
 - `scripts/terminal-backend-boundary-lint.sh` now allows `TerminalDeliveryShapeSampler.swift`
   to import `TerminalCore`, so the sampler holds the engine's position value and its rule
   directly. The other option kept the boundary but moved the sampler's baseline into
@@ -180,7 +186,7 @@ primary history is not in the stream.
   address the alternate grid alone, while full-history inspection keeps primary history
   before it. Cite this plan. Guards against someone "fixing" selectAll to match
   fullHistoryText again.
-- [ ] FU3. A width-changing resize reflows primary history and renumbers every row, but
+- [x] FU3. A width-changing resize reflows primary history and renumbers every row, but
   keeps the same viewport numbering, so `rowsAdvanced` reports e.g. 150 lines for one
   narrowing resize (probe: 20-col pane, 50 long lines, resize to 5 cols) and the sampler
   inflates h91plus. Start a new numbering in `Terminal.swift#resize` when the column count
@@ -206,3 +212,5 @@ primary history is not in the stream.
 - [x] C2. fix(terminal): reset the delivery sampler's top-row baseline on a screen switch (FU1, OOS3)
 - [x] C3. docs(terminal): record that alternate-screen selection addresses the alternate grid alone (FU2)
 - [x] C4. fix(terminal): anchor the alternate screen's viewport position to its stream origin — `Terminal.swift#absoluteViewportTopRow` and the damage snapshot's `absoluteTopRow` add `evictedRowCount`, so a primary eviction or `CSI 3 J` while the alt screen is active moves the position within one numbering (probe: 50 history lines, `ESC[?1049h`, `ESC[3J` → `rowsAdvanced` = 49; sampler counts 49 lines; snapshot forces a spurious full repaint). Compute both as `activeStream.origin + scrollProjection.topRow` (static `stream.origin` in the snapshot) and add an alt-screen `CSI 3 J` case to the viewport-position test. Also revisit the C1 implementation note that says these values stay unchanged on both screens.
+- [x] C5. fix(terminal): start a new viewport numbering when a resize changes the column count (FU3)
+- [ ] C6. refactor(terminal): make the raw viewport row internal so only rowsAdvanced(since:) is public (FU4)

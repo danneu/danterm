@@ -100,8 +100,9 @@ final class TerminalDeliveryShapeSampler {
         publishes += 1
         if isFullDamage { fullDamagePublishes += 1 }
         self.gridRows = gridRows
-        // A screen switch or a hard reset starts a new row numbering, which has no
-        // delta to the old one, so that publish counts zero lines. Browsing can move
+        // A screen switch, a hard reset, or a width change starts a new row
+        // numbering, which has no delta to the old one, so that publish counts zero
+        // lines. Browsing can move
         // the window backward; that is not a scroll either, so it counts zero too.
         let lines = lastViewportPosition
             .flatMap { viewportPosition.rowsAdvanced(since: $0) }

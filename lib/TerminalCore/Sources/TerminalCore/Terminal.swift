@@ -1505,8 +1505,9 @@ public struct Terminal: Equatable, Sendable {
     private var defaultColors: TerminalDefaultColors
     private var evictedRowCount = 0
     /// Names the row numbering `absoluteViewportTopRow` counts in, for `viewportPosition`.
-    /// A screen switch and a hard reset each start a new one. Kept out of value equality like
-    /// every other observation counter: it describes the path, not the screen state.
+    /// A screen switch, a hard reset, and a width change each start a new one. Kept out of
+    /// value equality like every other observation counter: it describes the path, not the
+    /// screen state.
     private var viewportNumbering = ObservationGeneration()
     // The three content-derived inspection fields below are read together, per printed
     // character, by `invalidateInspection`, whose guard rejects whenever all three are nil.
@@ -3113,6 +3114,10 @@ public struct Terminal: Equatable, Sendable {
         scrollRegion = nil
         if columns != oldColumnCount {
             resizeTabStops(from: oldColumnCount, to: columns)
+            // A width change refolds history and renumbers every row, so no row number from
+            // before it means the same row after it. A height change keeps each row's
+            // absolute stream position, so it keeps the numbering.
+            viewportNumbering.value &+= 1
         }
 
         withPrimaryScreenInstalled { terminal in
@@ -3268,7 +3273,8 @@ public struct Terminal: Equatable, Sendable {
     }
 
     /// `absoluteViewportTopRow` together with the numbering it counts in, so a consumer that
-    /// diffs two samples cannot read a screen switch or a hard reset as scrolled lines.
+    /// diffs two samples cannot read a screen switch, a hard reset, or a width change as
+    /// scrolled lines.
     public var viewportPosition: TerminalViewportPosition {
         TerminalViewportPosition(
             numbering: viewportNumbering.value,

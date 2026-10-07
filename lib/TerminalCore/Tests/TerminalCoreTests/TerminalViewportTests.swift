@@ -199,6 +199,28 @@ struct TerminalViewportTests {
         #expect(terminal.viewportPosition.rowsAdvanced(since: primary) == nil)
     }
 
+    @Test("a width change starts a new viewport numbering and a height change keeps it")
+    func viewportNumberingFollowsWidthChanges() throws {
+        // Intent: a resize that changes the column count starts a new row numbering, and a
+        //   height-only resize keeps the current one.
+        // Why it exists: a width change refolds primary history and renumbers every row, so
+        //   one narrowing resize read as 150 scrolled lines to the delivery sampler.
+        // Scenario: a 20-column pane holding 50 long lines is narrowed to 5 columns, then
+        //   only its height changes.
+        var terminal = try #require(Terminal(columns: 20, rows: 4))
+        for index in 0..<50 {
+            terminal.feed(Array("line \(index) is long text\r\n".utf8))
+        }
+        let wide = terminal.viewportPosition
+        terminal.resize(columns: 5, rows: 4)
+        let narrow = terminal.viewportPosition
+        #expect(narrow.absoluteTopRow != wide.absoluteTopRow)
+        #expect(narrow.rowsAdvanced(since: wide) == nil)
+
+        terminal.resize(columns: 5, rows: 6)
+        #expect(terminal.viewportPosition.rowsAdvanced(since: narrow) != nil)
+    }
+
     @Test("clearing primary history under the alternate screen moves no alternate position")
     func alternateViewportPositionIgnoresPrimaryHistoryClear() throws {
         // Intent: on the alternate screen, `CSI 3 J` neither moves the viewport position
