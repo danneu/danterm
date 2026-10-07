@@ -186,18 +186,12 @@ struct TerminalSelectionUnitTests {
         #expect(link.hyperlink.uri == "https://a.example/x")
     }
 
-    @Test("selection range APIs index the active stream while alternate screen is active")
-    func alternateScreenSelectionRangesCharacterization() throws {
-        // Intent: characterize -- not fix -- what character, terminal-token, and
-        //   line range queries return while the alternate screen is active over
-        //   retained primary scrollback.
-        // Why it exists: this is the baseline an upcoming point-local projection
-        //   optimization must preserve. The optimization replaces whole-stream row
-        //   materialization with indexed access, and alternate screen is the one
-        //   configuration where the active stream is not simply "all primary
-        //   history" -- scrollback and alt rows are concatenated with a hard seam.
-        //   Without this test the refactor could silently re-coordinate alt-screen
-        //   selection and nothing would fail.
+    @Test("selection range APIs index the alternate grid alone while the alternate screen is active")
+    func alternateScreenSelectionRanges() throws {
+        // Intent: on the alternate screen, character, terminal-token, and line range
+        //   queries index the alternate grid, and stream row r is alternate row r.
+        // Why it exists: the active stream used to put every retained primary row
+        //   before the alternate grid, so the same queries read primary history.
         // Scenario: a session scrolls output into history, then a full-screen
         //   program takes over the alternate screen; the user selects text.
         var terminal = try #require(Terminal(columns: 4, rows: 2))
@@ -207,65 +201,140 @@ struct TerminalSelectionUnitTests {
         #expect(terminal.isAlternateScreenActive)
         #expect(terminal.scrollbackRowCount == 5)
 
-        // The active stream is primary scrollback (rows 0-4) followed by the two
-        // alternate rows (5-6). Range queries index that concatenation.
         #expect(terminal.characterRange(at: .init(row: 0, column: 0)) == range(0, 0, 0, 1))
         #expect(terminal.terminalTokenRange(at: .init(row: 0, column: 0)) == range(0, 0, 0, 2))
         #expect(terminal.trimmedLogicalLineRange(at: .init(row: 0, column: 0)) == range(0, 0, 1, 1))
 
-        // The alternate rows sit at the end of the same stream, and a soft wrap
-        // joins them: the logical line spans the seam from row 5 into row 6.
-        #expect(terminal.characterRange(at: .init(row: 5, column: 0)) == range(5, 0, 5, 1))
-        #expect(terminal.terminalTokenRange(at: .init(row: 5, column: 0)) == range(5, 0, 5, 2))
-        #expect(terminal.trimmedLogicalLineRange(at: .init(row: 5, column: 0)) == range(5, 0, 6, 1))
-        #expect(terminal.terminalTokenRange(at: .init(row: 6, column: 0)) == range(5, 3, 6, 1))
+        // "WX YZ" soft-wraps at four columns, so the token "YZ" spans both alternate rows.
+        #expect(terminal.characterRange(at: .init(row: 1, column: 0)) == range(1, 0, 1, 1))
+        #expect(terminal.terminalTokenRange(at: .init(row: 1, column: 0)) == range(0, 3, 1, 1))
+        #expect(terminal.trimmedLogicalLineRange(at: .init(row: 1, column: 0)) == range(0, 0, 1, 1))
 
-        for (row, expected) in [(0, "ab"), (5, "WX"), (6, "YZ")] {
+        for (row, expected) in [(0, "WX"), (1, "YZ")] {
             var selected = terminal
             selected.setSelection(selected.terminalTokenRange(at: .init(row: row, column: 0)))
             #expect(selected.selectedText == expected)
         }
-
-        // The last retained primary row is truncated where the alternate screen
-        // replaced the live rows beneath it: "ij kl" reads back as "ij k".
-        var line = terminal
-        line.setSelection(line.trimmedLogicalLineRange(at: .init(row: 4, column: 0)))
-        #expect(line.selectedText == "ij k")
     }
 
-    @Test("a click on the alternate screen resolves against primary scrollback, not the alt row under the cursor")
-    func alternateScreenClickCoordinateMismatchCharacterization() throws {
-        // Intent: characterize the viewport-row -> stream-row mapping a real click
-        //   takes while the alternate screen is active, which does not currently
-        //   address the alternate rows at all.
-        // Why it exists: `scrollProjection` reports `totalRows == rows` while alt is
-        //   active, so `topRow` is 0 and viewport row 0 maps to stream row 0 -- the
-        //   oldest primary scrollback row -- even though the alt content the user
-        //   sees lives at the far end of the same stream. The point-local
-        //   optimization must preserve this mapping rather than accidentally
-        //   correcting it, because correcting it is a separate, deliberate change.
-        //   Pinning it also stops the bug from being reintroduced silently after
-        //   it is eventually fixed on purpose.
-        // Scenario: a full-screen program is showing "WX YZ"; the user
-        //   double-clicks the visible "WX" and the selection resolves to "ab",
-        //   text from primary scrollback that is not on screen.
+    @Test("double-click and shift-drag on the alternate screen select the alt text under the pointer")
+    func alternateScreenPointerSelectsAltText() throws {
+        // Intent: a pointer gesture on the alternate screen selects and copies the
+        //   cells under the pointer, never primary history.
+        // Why it exists: the highlight and the copied text used different row
+        //   origins on the alternate screen, so the highlight looked right while
+        //   Cmd-C copied primary history.
+        // Scenario: in lazygit, a shift-drag over visible text copied old shell
+        //   output instead (`ile +__structuredAttr`).
         var terminal = try #require(Terminal(columns: 4, rows: 2))
         terminal.feed(Array("ab cd\r\nef gh\r\nij kl\r\n".utf8))
         terminal.feed(Array("\u{1B}[?1047h\u{1B}[HWX YZ".utf8))
 
-        #expect(terminal.scrollProjection.totalRows == 2)
-        #expect(terminal.scrollProjection.topRow == 0)
-
         var state = TerminalInteractionState()
-        let decision = decideTerminalPointer(
+        let double = decideAndApply(
             .down(.left, cell: .init(column: 0, row: 0), clickCount: 2),
-            terminal: terminal,
+            terminal: &terminal,
             state: &state
         )
-        // Not "WX", which is what row 0 of the alternate screen displays.
-        #expect(decision.settledSelection == .selected(range(0, 0, 0, 2), granularity: .terminalToken))
-        applyTerminalPointerDecision(decision, to: &terminal)
-        #expect(terminal.selectedText == "ab")
+        #expect(double.settledSelection == .selected(range(0, 0, 0, 2), granularity: .terminalToken))
+        #expect(terminal.selectedText == "WX")
+
+        // Shift takes the drag back from a program that reports the mouse, as lazygit does.
+        var dragged = terminal
+        dragged.clearSelection()
+        dragged.feed(Array("\u{1B}[?1000;1006h".utf8))
+        var dragState = TerminalInteractionState()
+        decideAndApply(
+            .down(.left, cell: .init(column: 0, row: 0), modifiers: [.shift]),
+            terminal: &dragged,
+            state: &dragState
+        )
+        decideAndApply(
+            .move(cell: .init(column: 1, row: 0, offsetX: 1), modifiers: [.shift]),
+            terminal: &dragged,
+            state: &dragState
+        )
+        decideAndApply(
+            .up(.left, cell: .init(column: 1, row: 0, offsetX: 1), modifiers: [.shift]),
+            terminal: &dragged,
+            state: &dragState
+        )
+        #expect(dragged.selectionRange == range(0, 0, 0, 2))
+        #expect(dragged.selectedText == "WX")
+    }
+
+    @Test("a double-click on a blank alternate row never reaches primary history")
+    func alternateScreenBlankRowFallbackStaysOnAltGrid() throws {
+        // Intent: the nearest-unit fallback for a blank row searches only the
+        //   alternate grid.
+        // Why it exists: the fallback walks the stream backward, and primary history
+        //   used to sit before the alternate grid in that stream.
+        // Scenario: a full-screen program has drawn nothing above its cursor, and the
+        //   user double-clicks an empty row.
+        var blank = try #require(Terminal(columns: 8, rows: 3))
+        blank.feed(Array("history\r\nmore\r\nlines\r\nhere\r\n".utf8))
+        blank.feed(Array("\u{1B}[?1047h\u{1B}[H".utf8))
+        let empty = blank.terminalTokenRange(at: .init(row: 1, column: 2))
+        #expect(empty.start == empty.end)
+        blank.setSelection(empty)
+        #expect(blank.selectedText == "")
+
+        var below = try #require(Terminal(columns: 8, rows: 3))
+        below.feed(Array("history\r\nmore\r\nlines\r\nhere\r\n".utf8))
+        below.feed(Array("\u{1B}[?1047h\u{1B}[3;1Halt".utf8))
+        #expect(below.terminalTokenRange(at: .init(row: 0, column: 2)) == range(2, 0, 2, 3))
+    }
+
+    @Test("Select All on the alternate screen selects the alternate grid alone")
+    func alternateScreenSelectAll() throws {
+        // Intent: Select All covers the alternate screen only while it is active,
+        //   and the whole primary stream once the program exits.
+        // Why it exists: the alternate stream used to carry primary history, so Select
+        //   All in a full-screen program copied the shell's old output too.
+        // Scenario: the user presses Cmd-A in a full-screen program, then again after
+        //   it exits.
+        var terminal = try #require(Terminal(columns: 4, rows: 2))
+        terminal.feed(Array("ab cd\r\nef gh\r\nij kl\r\n".utf8))
+        terminal.feed(Array("\u{1B}[?1047h\u{1B}[HWX YZ".utf8))
+
+        terminal.selectAll()
+        #expect(terminal.selectedText == "WX YZ")
+
+        terminal.feed(Array("\u{1B}[?1047l".utf8))
+        terminal.selectAll()
+        #expect(terminal.selectedText == terminal.primaryHistoryText)
+        #expect(terminal.selectedText?.hasPrefix("ab cd") == true)
+    }
+
+    @Test("selection on the alternate screen survives primary eviction and a resize")
+    func alternateScreenSelectionAfterPrimaryEviction() throws {
+        // Intent: once primary history has dropped old rows, a click on the alternate
+        //   screen after a resize still selects alternate text.
+        // Why it exists: the eviction count is the primary stream's origin; the
+        //   alternate stream must not depend on it.
+        // Scenario: a long-running shell evicts history, then the user opens a
+        //   full-screen program, resizes the pane, and double-clicks a word.
+        var terminal = try #require(Terminal(
+            columns: 8,
+            rows: 2,
+            scrollbackBudgetBytes: historyBudget(lines: 2, cells: 8, paneColumns: 10)
+        ))
+        for index in 0..<12 {
+            terminal.feed(Array("line\(index)\r\n".utf8))
+        }
+        #expect(terminal.absoluteViewportTopRow > terminal.scrollProjection.topRow)
+
+        terminal.feed(Array("\u{1B}[?1049h\u{1B}[Hfoo bar".utf8))
+        terminal.resize(columns: 10, rows: 3)
+
+        var state = TerminalInteractionState()
+        let double = decideAndApply(
+            .down(.left, cell: .init(column: 5, row: 0), clickCount: 2),
+            terminal: &terminal,
+            state: &state
+        )
+        #expect(double.settledSelection == .selected(range(0, 4, 0, 7), granularity: .terminalToken))
+        #expect(terminal.selectedText == "bar")
     }
 
     @Test("nearest-unit fallback searches the whole stream backward, then forward")

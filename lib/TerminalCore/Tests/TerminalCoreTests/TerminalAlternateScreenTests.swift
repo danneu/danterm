@@ -230,6 +230,68 @@ struct TerminalAlternateScreenTests {
         #expect(terminal.scrollbackRowCount == 0)
         terminal.feed(Array("\u{1B}[?1047l".utf8))
         expectValidGrid(terminal)
+
+        // ED 3 clears primary history behind the alternate screen. The alternate stream holds
+        // no history, so its anchors neither move nor retire, and the cleared rows stay gone.
+        var anchored = try #require(Terminal(columns: 24, rows: 2))
+        anchored.feed(Array("one\r\ntwo\r\nthree\r\n".utf8))
+        anchored.feed(Array("\u{1B}[?1047h\u{1B}[Hsee https://alt.test\r\nWX".utf8))
+        #expect(anchored.scrollbackRowCount > 0)
+        anchored.setSelection(anchored.terminalTokenRange(at: .init(row: 1, column: 0)))
+        let link = try #require(anchored.activatableLink(at: .init(row: 0, column: 6)))
+        let admitted = anchored.setHoveredLink(link)
+        #expect(admitted)
+
+        anchored.feed(Array("\u{1B}[3J".utf8))
+        #expect(anchored.scrollbackRowCount == 0)
+        #expect(anchored.selectedText == "WX")
+        #expect(anchored.hoveredLink?.range == link.range)
+
+        anchored.feed(Array("\u{1B}[?1047l".utf8))
+        anchored.selectAll()
+        #expect(anchored.selectedText == "three")
+    }
+
+    @Test("a link on an alternate row resolves to the alt link and retires when its row is overwritten")
+    func alternateScreenLinkHoverAndActivation() throws {
+        // Intent: link hover and activation on the alternate screen read the cells under the
+        //   pointer, and an overwrite of the hovered row drops the hover.
+        // Why it exists: link lookup, the hover anchor, and its retire path each counted
+        //   primary history rows on the alternate screen, so a pointer over an alternate row
+        //   resolved a link from primary history and an overwrite missed the hover.
+        // Scenario: a full-screen program shows a URL while older shell output with its own
+        //   URL sits in primary history.
+        var terminal = try #require(Terminal(columns: 24, rows: 2))
+        terminal.feed(Array("old https://old.test\r\nmore\r\nlines\r\n".utf8))
+        terminal.feed(Array("\u{1B}[?1047h\u{1B}[Hsee https://alt.test".utf8))
+
+        let link = try #require(terminal.activatableLink(at: .init(row: 0, column: 6)))
+        #expect(link.hyperlink.uri == "https://alt.test")
+        #expect(link.range == TerminalTextRange(
+            start: .init(row: 0, column: 4),
+            end: .init(row: 0, column: 20)
+        ))
+
+        var state = TerminalInteractionState()
+        let down = decideTerminalPointer(
+            .down(.left, cell: .init(column: 6, row: 0), modifiers: [.command]),
+            terminal: terminal,
+            state: &state
+        )
+        applyTerminalPointerDecision(down, to: &terminal)
+        let up = decideTerminalPointer(
+            .up(.left, cell: .init(column: 7, row: 0), modifiers: [.command]),
+            terminal: terminal,
+            state: &state
+        )
+        #expect(up.openLink?.uri == "https://alt.test")
+        applyTerminalPointerDecision(up, to: &terminal)
+
+        let hovered = terminal.setHoveredLink(link)
+        #expect(hovered)
+        #expect(terminal.hoveredLink?.range == link.range)
+        terminal.feed(Array("\u{1B}[1;5Hxxxx".utf8))
+        #expect(terminal.hoveredLink == nil)
     }
 
     @Test("alternate display erases and DECALN do not sever the primary history seam")

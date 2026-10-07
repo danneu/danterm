@@ -6,21 +6,21 @@
 // function of the width, which `31/I1` forbids storing -- so the reader re-derives the margin
 // from the grid's first cell, and when that cell is not a wide head it shows the blank the
 // store remembered instead (`openTailPendingMarginCell`). While the alternate screen is active
-// the *active* stream severs that seam: the last retained row cannot soft-wrap into rows that
-// belong to another screen. The *primary* stream (history followed by the primary screen)
-// keeps the seam whichever screen is showing.
+// the *active* stream holds no history at all, so it is a bare grid with no seam; only the
+// whole-stream inspection dumps put history before the alternate grid, and they sever the seam:
+// the last retained row cannot soft-wrap into rows that belong to another screen. The *primary*
+// stream (history followed by the primary screen) keeps the seam whichever screen is showing.
 //
 // Everything that reads a row across that seam -- row copies, single margin cells, and the
 // kinds-only geometry read -- asks this file. Nothing outside it names
 // `openTailPendingMarginCell` or `projectedMarginCell`; `scripts/display-row-projection-lint.sh`
 // enforces that. The projector never reads the terminal's active-screen flag: a factory on
-// `Terminal` (`activeDisplayRows`, `primaryDisplayRows`) picks the stream, and the projector
-// only knows which grid follows history and whether the seam is preserved or severed.
+// `Terminal` (`activeDisplayRows`, `inspectionDisplayRows`, `primaryDisplayRows`) picks the
+// stream, and the projector only knows which grid follows history and whether the seam is
+// preserved or severed.
 //
-// Two stream-row conventions coexist above this file (`ProjectionRows` indexes an alternate
-// row at `historyRows + r`, the viewport path at `r`). Both agree on the history index, and
-// only history rows have a seam, so callers map their own convention and hand this file a
-// history index or a grid index -- never a stream row.
+// Callers hand this file a history index or a grid index -- never a stream row. A stream row
+// below the projector's `historyRowCount` is history, and the rest are grid rows offset by it.
 
 import DequeModule
 

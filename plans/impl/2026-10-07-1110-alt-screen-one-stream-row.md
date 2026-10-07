@@ -1,0 +1,166 @@
+# Alternate screen: the active stream holds no primary history
+
+## Problem
+
+On the alternate screen, pointer gestures read text from primary history
+instead of the cells under the pointer. In lazygit, a shift-drag over
+`plan/261005-2315/FU44` highlights the right cells, but Cmd-C copies
+`ile +__structuredAttr`, which is old shell output in primary history.
+
+Evidence and premises, read from the code:
+
+- The engine uses two meanings of "stream row" while the alternate screen is
+  active.
+  - Grid index: the alt branch of `Terminal.deriveScrollProjection` reports
+    `topRow` 0. Pointer mapping
+    (`TerminalInteractionPolicy.swift#streamPosition`), the highlight, the
+    cursor, and the viewport readers follow it.
+  - History then grid: the text stream that selection text, word lookup,
+    links, and Select All read puts every retained primary row before the
+    alt grid. The anchor retire path (`Terminal.swift#invalidateInspectionState`)
+    and the selection clamp also count history rows on the alt screen.
+- So a selection on alt row `r` copies primary history row `r`. The highlight
+  uses the same wrong origin, so it looks correct.
+- The same mismatch breaks double-click and triple-click selection, link
+  hover and activation, and the retire of a hovered link when the program
+  overwrites its row.
+- The nearest-unit fallback for a click on a blank row searches the whole
+  stream backward. With history in the alt stream, it can return history
+  text.
+- `TerminalSelectionUnitTests.swift#alternateScreenClickCoordinateMismatchCharacterization`
+  pins the wrong result on purpose and says the fix is a separate,
+  deliberate change. This is that change.
+- Facts that keep the fix small:
+  - Every alt-screen switch clears selection, link, and search state.
+  - Local scrolling, search, and the scrollbar are already off on the alt
+    screen.
+  - No `danterm` CLI command takes selection coordinates. `pane rows`,
+    `pane read`, and `fullHistoryText` build their own history-plus-grid
+    stream, and `paneRowsOrigin` already translates viewport rows into it.
+- Primary history can still change while the alt screen is active. `CSI 3 J`
+  on the alt screen clears it (`TerminalAlternateScreenTests.swift#alternateScrollbackIsolation`),
+  and a resize can drop old rows. Both run `Terminal.swift#handleEviction`,
+  which advances the one stream origin and retires every anchor before it.
+  Today alt anchors sit past the history rows, so they survive. With the
+  history rows gone from the alt stream, alt anchors would sit at that
+  origin and be retired, though their cells did not change.
+- Ghostty gives the alt screen no scrollback. Its selection and Select All
+  cover only the alt screen.
+
+## Decision
+
+- D1. The active stream is the active history followed by the live grid. On
+  the alternate screen, the active history is empty. The one place that
+  chooses the active stream by screen is the only active-stream reader of
+  the screen flag. Every active-stream reader and writer counts history rows
+  through it, so the alt-screen branches in the viewport, cursor, and scroll
+  projection code are deleted rather than kept in step.
+- D3. Select All on the alt screen selects only the alt screen. The user
+  approved this behavior change.
+- D4. The history-plus-grid stream on the alt screen survives only for
+  every inspection dump (`pane rows`, `pane read`, `fullHistoryText`,
+  `rowStructure`). No gesture can reach it.
+
+There is no separate bound on what a gesture may read: on the alt screen,
+primary history is not in the stream.
+
+## Invariants
+
+- I1. A viewport row maps to the same stream row in pointer mapping, the
+  selection highlight, the cursor, link hover, and selection text, on both
+  screens.
+- I2. On the alternate screen, the active stream contains no primary history
+  row.
+- I3. On the primary screen, selection, word and line lookup, Select All,
+  links, and the scroll projection behave as they do today.
+- I4. `pane rows`, `pane read`, and `pane cells` keep their documented
+  meaning. `integrations/danterm/SKILL.md` does not change.
+- I6. Every anchor the engine stores, clamps, or retires on the active stream
+  uses the active history count and the active stream's origin. On the alt
+  screen that origin does not move when primary history changes, so a
+  primary eviction or `CSI 3 J` neither retires nor shifts an alt anchor.
+
+## Proof obligations
+
+- PO1. Shift-drag and double-click over alt text, with primary history
+  present, select and copy the alt text. Both characterization tests flip:
+  `TerminalSelectionUnitTests.swift#alternateScreenClickCoordinateMismatchCharacterization`
+  to this result, and
+  `TerminalSelectionUnitTests.swift#alternateScreenSelectionRangesCharacterization`
+  to character, token, and logical-line ranges at alt rows 0 and 1. The
+  history-seam truncation it also pinned is a dump fact and stays covered by
+  `TerminalAlternateScreenTests.swift#activeAndPrimaryHistoryProjections`
+  (PO7). (I1, I2)
+- PO2. A double-click on a blank alt row, with primary history present,
+  never returns primary text. (I2)
+- PO3. Select All on the alt screen yields only the alt grid text. After
+  leaving the alt screen, Select All yields the whole primary stream. (I2,
+  I3, D3)
+- PO4. A link on an alt row, with primary history behind it, resolves on
+  hover and activation to the alt link. When the program overwrites that
+  row, the hover state is gone. (I1, I6)
+- PO5. The alt-screen scroll projection is unchanged: the viewport covers
+  the whole stream, starts at row 0, and follows. The existing alt projection
+  assertion in `TerminalViewportTests.swift` pins it. (D1)
+- PO6. After primary history has dropped old rows, entering the alt screen,
+  resizing, and then clicking selects alt text. (I2, AR2)
+- PO9. Extend `alternateScrollbackIsolation`: with primary history present,
+  select alt text and hover an alt link, then send `CSI 3 J`. The selection
+  still copies the same alt text, and the hovered link keeps its range. After
+  leaving the alt screen, Select All returns no cleared history. (I6)
+- PO7. `pane rows`, `pane read`, and `pane cells` output on the alt screen is
+  unchanged. (I4, D4)
+- PO8. The existing primary-screen selection, word lookup, Select All, and
+  scroll suites pass unchanged. (I3)
+
+## Non-goals, accepted risks, rejected ideas
+
+- OOS1. Search and local scrolling on the alt screen stay off.
+- OOS3. `absoluteViewportTopRow` jumps when the alt screen is entered or
+  left, so the delivery sampler counts a burst of lines on exit. That is a
+  separate sampler bug, fixed on its own terms (reset on a screen switch).
+  See FU1.
+- AR2. On the alt screen, anchor rows can share absolute row numbers with
+  primary stream rows. This is safe because no selection or link anchor
+  survives a screen switch, and a primary history change does not move the
+  alt origin (I6). PO6, PO9, and the existing switch-clearing test pin it.
+- RI1. History plus grid on both screens, with the alt viewport pinned to
+  the bottom and a range limit on gesture readers. It rewrites the viewport
+  side, adds a limit that every future reader must remember, and keeps
+  history in the alt stream. It would have fixed the sampler jump for free,
+  but that bug is separate (OOS3).
+- RI2. A spot fix: one viewport-origin property used by pointer mapping and
+  the highlight. Both row meanings survive, and the blank-row fallback still
+  leaks history.
+
+## Implementation discretion
+
+- Whether the dump-only history-plus-grid projection gets a distinct name,
+  as long as no gesture-side reader can reach it (D4).
+- How the alt origin is chosen (a constant, or the primary origin frozen at
+  entry), as long as I6 holds.
+
+## Implementation notes
+
+- The alt origin is the constant zero. `Terminal.swift#activeStream` is the one active-stream
+  reader of the screen flag; it returns the active history count and origin, and
+  `activeDisplayRows` builds a bare-grid projector when that history is empty.
+- The dump-only projection is named `inspectionDisplayRows`. Besides `fullHistoryText` and
+  `rowStructure`, it also serves `scrollbackRow(at:)`, which reads history rows on either
+  screen and must keep the severed seam on the alt screen
+  (`TerminalRetainedRowReadPathTests`, `TerminalStateSynchronizationTests` pin it).
+- `absoluteViewportTopRow` and the damage snapshot's `absoluteTopRow` still add
+  `evictedRowCount`. Their values do not change on either screen, so the sampler jump stays
+  exactly as OOS3 and FU1 describe.
+- Search keeps `evictedRowCount`: it is off on the alt screen, so its origin is always the
+  primary one. The width-change anchor restatement keeps it too, because it runs only with the
+  primary screen installed, and an alt-screen resize clears inspection state first.
+
+## Follow Up
+
+- [ ] FU1. Reset the delivery sampler's top-row baseline on a screen switch
+  so entering or leaving the alt screen does not count lines (OOS3).
+
+## Commit progress
+
+- [x] C1. fix(terminal): keep primary history out of the alternate screen's active stream

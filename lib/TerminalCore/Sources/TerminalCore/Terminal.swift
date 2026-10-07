@@ -838,10 +838,10 @@ public struct Terminal: Equatable, Sendable {
     /// rows -- so a point-local query reads only the rows it touches instead of materializing a
     /// copy of the whole retained stream on every pointer event.
     ///
-    /// The seam and alternate-screen rules come from the active `DisplayRowProjector`, which is
+    /// The seam rule and the history count come from the active `DisplayRowProjector`, which is
     /// what lets an indexed reader match the materialized projection row for row. A live row sits
-    /// at `historyRows + r` here whichever screen is active; the projector takes grid indices, so
-    /// the mapping happens at each subscript.
+    /// at `historyRows + r` here, where `historyRows` is zero on the alternate screen; the
+    /// projector takes grid indices, so the mapping happens at each subscript.
     ///
     /// Constructing one is O(1): both row collections are copy-on-write and nothing here mutates
     /// them, so the whole type is a store, a row deque and a projector.
@@ -1674,6 +1674,44 @@ public struct Terminal: Equatable, Sendable {
     /// around every `feed` and roughly 200 times per planned frame.
     private var historyRowCount: Int { history.store.grandDisplayRowTotal }
 
+    /// The shape of the active stream, the one every gesture, anchor, and viewport row reads:
+    /// the active history followed by the live grid.
+    ///
+    /// On the alternate screen the active history is empty, so a viewport row, a stream row and
+    /// a grid row are the same number, and no gesture can reach primary history. The origin is
+    /// then the constant zero rather than `evictedRowCount`, so a primary eviction or `CSI 3 J`
+    /// neither shifts nor retires an alternate-screen anchor. Alternate anchors may share
+    /// absolute row numbers with primary ones; that is safe because every screen switch clears
+    /// selection, link, and search state.
+    struct ActiveStream {
+        /// Retained history rows that precede the live grid in this stream.
+        let historyRowCount: Int
+        /// The absolute row that stream row zero pins.
+        let origin: Int
+    }
+
+    /// The only active-stream reader of the screen flag. Static so the per-action damage
+    /// snapshot can call it with scalars, without a member read that copies the terminal
+    /// (`research/39/F2`).
+    @inline(__always)
+    private static func activeStream(
+        isAlternateScreenActive: Bool,
+        historyRowCount: Int,
+        evictedRowCount: Int
+    ) -> ActiveStream {
+        isAlternateScreenActive
+            ? ActiveStream(historyRowCount: 0, origin: 0)
+            : ActiveStream(historyRowCount: historyRowCount, origin: evictedRowCount)
+    }
+
+    private var activeStream: ActiveStream {
+        Self.activeStream(
+            isAlternateScreenActive: isAlternateScreenActive,
+            historyRowCount: historyRowCount,
+            evictedRowCount: evictedRowCount
+        )
+    }
+
     /// Exposes the semantic SGR pen without allowing callers to mutate terminal state.
     ///
     /// The `didSet` is what keeps `H3` cheap. Every cell write sources its style from this pen or
@@ -1903,16 +1941,17 @@ public struct Terminal: Equatable, Sendable {
         // Derived, not read through `scrollProjection`: this runs once per parser action from
         // inside a `mutating` method, where a member read copies the whole terminal
         // (`research/39/F2`, `D5`).
-        let projection = Terminal.deriveScrollProjection(
+        let stream = Terminal.activeStream(
             isAlternateScreenActive: isAlternateScreenActive,
-            rowCount: rowCount,
             historyRowCount: historyRowCount,
-            viewportState: viewportState,
             evictedRowCount: evictedRowCount
         )
-        let cursorStreamRow = isAlternateScreenActive
-            ? screen.cursor.row
-            : historyRowCount + screen.cursor.row
+        let projection = Terminal.deriveScrollProjection(
+            stream: stream,
+            rowCount: rowCount,
+            viewportState: viewportState
+        )
+        let cursorStreamRow = stream.historyRowCount + screen.cursor.row
         let cursorWindowRow = cursorStreamRow - projection.topRow
         return DamageActionSnapshot(
             cursor: (0..<rowCount).contains(cursorWindowRow)
@@ -3171,28 +3210,20 @@ public struct Terminal: Equatable, Sendable {
         projectedHistoryText(from: presentedRows)
     }
 
-    /// Derives the window from the five values it depends on, so no caller reads it as a member.
+    /// Derives the window from the values it depends on, so no caller reads it as a member.
     ///
     /// A static function and not a computed property because the per-action damage snapshot needs
     /// this from inside a `mutating` method: reading it there through `self` made the compiler
     /// copy the whole terminal for the borrow, once per parser action (`research/39/F2`, `D5`).
-    /// Every argument is a cheap scalar or the viewport enum, so the call carries no grid.
+    /// Every argument is a cheap scalar or the viewport enum, so the call carries no grid. The
+    /// alternate screen needs no branch: its active history is empty, so the window is the
+    /// whole stream, starts at row zero, and follows.
     private static func deriveScrollProjection(
-        isAlternateScreenActive: Bool,
+        stream: ActiveStream,
         rowCount: Int,
-        historyRowCount: Int,
-        viewportState: ViewportState,
-        evictedRowCount: Int
+        viewportState: ViewportState
     ) -> TerminalScrollProjection {
-        if isAlternateScreenActive {
-            return TerminalScrollProjection(
-                totalRows: rowCount,
-                topRow: 0,
-                windowRows: rowCount,
-                isFollowing: true
-            )
-        }
-        let totalRows = historyRowCount + rowCount
+        let totalRows = stream.historyRowCount + rowCount
         let maximumTop = max(0, totalRows - rowCount)
         let topRow: Int
         let isFollowing: Bool
@@ -3201,7 +3232,7 @@ public struct Terminal: Equatable, Sendable {
             topRow = maximumTop
             isFollowing = true
         case let .browsing(anchor):
-            topRow = min(max(anchor.row - evictedRowCount, 0), maximumTop)
+            topRow = min(max(anchor.row - stream.origin, 0), maximumTop)
             isFollowing = false
         }
         return TerminalScrollProjection(
@@ -3215,11 +3246,9 @@ public struct Terminal: Equatable, Sendable {
     /// Exposes the current visual-row extent and window for scrollbar and inspection consumers.
     public var scrollProjection: TerminalScrollProjection {
         Terminal.deriveScrollProjection(
-            isAlternateScreenActive: isAlternateScreenActive,
+            stream: activeStream,
             rowCount: rowCount,
-            historyRowCount: historyRowCount,
-            viewportState: viewportState,
-            evictedRowCount: evictedRowCount
+            viewportState: viewportState
         )
     }
 
@@ -3247,13 +3276,14 @@ public struct Terminal: Equatable, Sendable {
     public mutating func scroll(toTopRow requestedRow: Int) {
         guard isAlternateScreenActive == false else { return }
         let previous = viewportState
-        let maximumTop = max(0, historyRowCount + screen.rows.count - rowCount)
+        let stream = activeStream
+        let maximumTop = max(0, stream.historyRowCount + screen.rows.count - rowCount)
         let topRow = min(max(requestedRow, 0), maximumTop)
         if topRow == maximumTop {
             viewportState = .following
         } else {
             viewportState = .browsing(
-                top: TextAnchor(row: evictedRowCount + topRow, column: 0)
+                top: TextAnchor(row: stream.origin + topRow, column: 0)
             )
         }
         if viewportState != previous {
@@ -3277,7 +3307,7 @@ public struct Terminal: Equatable, Sendable {
     /// Exposes one retained row without allowing callers to mutate terminal storage.
     public func scrollbackRow(at index: Int) -> TerminalScrollbackRow? {
         guard let stored = history.store.paintedDisplayRow(at: index) else { return nil }
-        let projector = activeDisplayRows
+        let projector = inspectionDisplayRows
         let folded = projector.project(stored, projector.facts(forHistoryRow: index))
         let row = folded.materialized(to: columnCount)
         return TerminalScrollbackRow(
@@ -3571,7 +3601,7 @@ public struct Terminal: Equatable, Sendable {
     /// Projects retained history and the viewport as logical text without a final newline.
     public var fullHistoryText: String {
         guard isAlternateScreenActive else { return primaryHistoryText }
-        let projector = activeDisplayRows
+        let projector = inspectionDisplayRows
         var stream = history.store.allPaintedDisplayRows()
         if let last = stream.indices.last {
             stream[last] = projector.project(stream[last], projector.facts(forHistoryRow: last))
@@ -3586,14 +3616,14 @@ public struct Terminal: Equatable, Sendable {
     /// expose (`TerminalRowStructure`) is introduced when a row is admitted or reflowed, which
     /// is exactly when the row is leaving the window a viewport projection would show.
     public var rowStructure: [TerminalRowStructure] {
-        let projector = activeDisplayRows
+        let projector = inspectionDisplayRows
         let storedRetained = history.store.allPaintedDisplayRows()
         var retained = storedRetained
         let storedLiveRows = screen.rows
         let liveRows = projector.projectedGridRows()
-        // Projected through the active stream's seam, so the dump reports what a reader would
-        // see: the open tail's final display row gets back the `.spacerHead` admission dropped,
-        // and an active alternate screen severs the wrap into the rows appended after history.
+        // Projected through the inspection stream's seam: the open tail's final display row
+        // gets back the `.spacerHead` admission dropped, and an active alternate screen severs
+        // the wrap into the rows appended after history.
         if let last = retained.indices.last {
             retained[last] = projector.project(retained[last], projector.facts(forHistoryRow: last))
         }
@@ -4024,10 +4054,11 @@ public struct Terminal: Equatable, Sendable {
         recordDamage(since: before)
     }
 
-    /// Selects the entire retained stream -- scrollback through viewport -- so callers copy full
-    /// history without deriving stream bounds themselves. The extent is computed here from the same
-    /// projection `fullHistoryText` uses, so the selected text equals it; an empty or blank buffer
-    /// yields a present but empty selection, which keeps `selectedText` non-nil (and therefore
+    /// Selects the entire active stream -- scrollback through viewport on the primary screen, the
+    /// alternate grid alone on the alternate screen -- so callers copy it without deriving stream
+    /// bounds themselves. On the primary screen the selected text equals `fullHistoryText`; on the
+    /// alternate screen that dump keeps primary history and the selection does not. An empty or
+    /// blank buffer yields a present but empty selection, which keeps `selectedText` non-nil (and therefore
     /// `hasSelection` true) for Copy enablement rather than leaving the terminal unselected.
     public mutating func selectAll() {
         let before = damageActionSnapshot
@@ -4040,7 +4071,7 @@ public struct Terminal: Equatable, Sendable {
                 isCaret: false
             )
         } else {
-            let anchor = TextAnchor(row: evictedRowCount, column: 0)
+            let anchor = TextAnchor(row: activeStream.origin, column: 0)
             selection = SettledSelection(
                 anchorUnit: emptyUnit(at: anchor),
                 focus: anchor,
@@ -4126,7 +4157,7 @@ public struct Terminal: Equatable, Sendable {
         // mark from re-classifying its whitespace base.
         let content = projectionUnits(
             from: Array(stream[line.start.row...line.end.row]),
-            absoluteBase: evictedRowCount + line.start.row
+            absoluteBase: activeStream.origin + line.start.row
         ).filter { $0.isHardBoundary == false && isWhitespaceUnit($0) == false }
         guard let first = content.first, let last = content.last else { return empty }
         return publicRange(TextAnchorRange(start: first.start, end: last.end)) ?? empty
@@ -4252,7 +4283,7 @@ public struct Terminal: Equatable, Sendable {
     private func detectedLink(at position: TerminalTextPosition) -> TerminalResolvedLink? {
         let stream = activeProjection()
         let lineRange = logicalLineRange(at: position, in: stream)
-        let absoluteBase = evictedRowCount
+        let absoluteBase = activeStream.origin
         let rowRadius = Self.maximumHyperlinkTargetBytes / columnCount + 2
         let targetRow = min(max(position.row, lineRange.start.row), lineRange.end.row)
         let firstRow = max(lineRange.start.row, targetRow - rowRadius)
@@ -4478,18 +4509,17 @@ public struct Terminal: Equatable, Sendable {
     private var presentedRows: [GridRow] {
         let topRow = scrollProjection.topRow
         let bottomRow = topRow + rowCount
-        var rows: [GridRow]
-        if isAlternateScreenActive {
-            rows = Array(screen.rows[topRow..<bottomRow])
-        } else {
-            let retainedStart = min(topRow, historyRowCount)
-            let retainedEnd = min(bottomRow, historyRowCount)
-            rows = history.store.paintedDisplayRows(in: retainedStart..<retainedEnd)
-            if bottomRow > historyRowCount {
-                let liveStart = max(0, topRow - historyRowCount)
-                let liveEnd = bottomRow - historyRowCount
-                rows.append(contentsOf: screen.rows[liveStart..<liveEnd])
-            }
+        let streamHistoryRows = activeStream.historyRowCount
+        var rows: [GridRow] = []
+        if topRow < streamHistoryRows {
+            rows = history.store.paintedDisplayRows(
+                in: topRow..<min(bottomRow, streamHistoryRows)
+            )
+        }
+        if bottomRow > streamHistoryRows {
+            let liveStart = max(0, topRow - streamHistoryRows)
+            let liveEnd = bottomRow - streamHistoryRows
+            rows.append(contentsOf: screen.rows[liveStart..<liveEnd])
         }
         precondition(rows.count == rowCount, "viewport projection exceeded the active stream")
         let projector = activeDisplayRows
@@ -4533,7 +4563,7 @@ public struct Terminal: Equatable, Sendable {
                         : nil
                     let margin = projector.margin(
                         stored: storedMargin,
-                        projector.facts(forHistoryRow: historyRowCount - 1)
+                        projector.facts(forHistoryRow: projector.historyRowCount - 1)
                     )
                     kinds[columnCount - 1] = TerminalCellGeometry(kind: margin.kind)
                 }
@@ -4558,27 +4588,39 @@ public struct Terminal: Equatable, Sendable {
     /// `LogicalLineStore.advance(_:)`, so the number of locates a frame spends is a small
     /// constant rather than one per visible row.
     private func historyCursor(atStreamRow index: Int) -> LogicalLineStore.DisplayRowCursor? {
-        guard isAlternateScreenActive == false, index >= 0, index < historyRowCount else {
-            return nil
-        }
+        guard index >= 0, index < activeStream.historyRowCount else { return nil }
         return history.store.locate(displayRow: index)
     }
 
     private func viewportStreamRow(at index: Int) -> GridRow? {
         guard index >= 0 else { return nil }
-        if isAlternateScreenActive {
-            return screen.rows.indices.contains(index) ? screen.rows[index] : nil
+        let streamHistoryRows = activeStream.historyRowCount
+        if index < streamHistoryRows {
+            return history.store.paintedDisplayRow(at: index)
         }
-        if let row = history.store.paintedDisplayRow(at: index) {
-            return row
-        }
-        let liveIndex = index - historyRowCount
+        let liveIndex = index - streamHistoryRows
         return screen.rows.indices.contains(liveIndex) ? screen.rows[liveIndex] : nil
     }
 
-    /// The active stream: history followed by the live screen, severed while the alternate
-    /// screen is active. The one place the active-screen flag reaches the seam rule.
+    /// The active stream's rows: the active history followed by the live screen. With the
+    /// alternate screen active that history is empty, so the projector is the bare grid.
     var activeDisplayRows: DisplayRowProjector {
+        guard activeStream.historyRowCount > 0 else {
+            return DisplayRowProjector(grid: screen.rows, columns: columnCount)
+        }
+        return DisplayRowProjector(
+            history: history.store,
+            grid: screen.rows,
+            columns: columnCount,
+            seam: .preserved
+        )
+    }
+
+    /// All of retained history followed by the live screen, severed while the alternate screen
+    /// is active. Reserved for the inspection dumps (`fullHistoryText`, `rowStructure`,
+    /// `scrollbackRow(at:)`) that `pane rows` and `pane read` number; no gesture reads it,
+    /// because on the alternate screen its history is not part of the active stream.
+    var inspectionDisplayRows: DisplayRowProjector {
         DisplayRowProjector(
             history: history.store,
             grid: screen.rows,
@@ -4609,16 +4651,14 @@ public struct Terminal: Equatable, Sendable {
         return projector.margin(of: row, viewportRowFacts(projector, at: streamRow))
     }
 
-    /// Maps the viewport's stream-row convention onto the projector's: with the alternate
-    /// screen active every viewport row is a grid row at its own index, otherwise the rows
-    /// below `historyRowCount` are history and the rest are grid rows offset by it.
+    /// Maps an active stream row onto the projector's history or grid index: the rows below
+    /// the projector's history count are history, and the rest are grid rows offset by it.
     private func viewportRowFacts(
         _ projector: DisplayRowProjector,
         at streamRow: Int
     ) -> DisplayRowProjector.RowFacts {
-        if isAlternateScreenActive { return projector.facts(forGridRow: streamRow) }
-        if streamRow < historyRowCount { return projector.facts(forHistoryRow: streamRow) }
-        return projector.facts(forGridRow: streamRow - historyRowCount)
+        if streamRow < projector.historyRowCount { return projector.facts(forHistoryRow: streamRow) }
+        return projector.facts(forGridRow: streamRow - projector.historyRowCount)
     }
 
     private mutating func revealSearchMatchIfNeeded(_ match: TextAnchorRange) {
@@ -4641,7 +4681,7 @@ public struct Terminal: Equatable, Sendable {
     }
 
     /// Rows the active text projection spans, for the clamps that need only its extent.
-    private var projectionRowCount: Int { historyRowCount + screen.rows.count }
+    private var projectionRowCount: Int { activeStream.historyRowCount + screen.rows.count }
 
     /// Builds the non-retained grid view one search operation reads.
     private var searchContext: Search.Context {
@@ -4670,7 +4710,7 @@ public struct Terminal: Equatable, Sendable {
     private func activeProjectionRows() -> [GridRow] {
         Instrument.wholeProjection.record()
         let projector = activeDisplayRows
-        var stream = history.store.allPaintedDisplayRows()
+        var stream = projector.historyRowCount > 0 ? history.store.allPaintedDisplayRows() : []
         if let last = stream.indices.last {
             stream[last] = projector.project(stream[last], projector.facts(forHistoryRow: last))
         }
@@ -4679,7 +4719,7 @@ public struct Terminal: Equatable, Sendable {
     }
 
     private func projectionUnits() -> [ProjectionUnit] {
-        projectionUnits(from: activeProjectionRows(), absoluteBase: evictedRowCount)
+        projectionUnits(from: activeProjectionRows(), absoluteBase: activeStream.origin)
     }
 
     private func projectionUnits(
@@ -4801,7 +4841,7 @@ public struct Terminal: Equatable, Sendable {
         var result = ""
         forEachProjectionUnit(
             from: activeProjectionRows(),
-            absoluteBase: evictedRowCount
+            absoluteBase: activeStream.origin
         ) { unit in
             if unit.start >= range.start && unit.end <= range.end {
                 // Scalar at a time -- see `projectedHistoryText(from:)`; the same quadratic
@@ -4824,8 +4864,8 @@ public struct Terminal: Equatable, Sendable {
         guard let lastContentRow = stream.lastIndex(where: Self.rowContainsContent) else {
             return false
         }
-        let firstRow = max(0, range.start.row - evictedRowCount)
-        let lastRow = min(lastContentRow, range.end.row - evictedRowCount)
+        let firstRow = max(0, range.start.row - activeStream.origin)
+        let lastRow = min(lastContentRow, range.end.row - activeStream.origin)
         guard firstRow <= lastRow else { return false }
 
         for rowIndex in firstRow...lastRow {
@@ -4834,7 +4874,7 @@ public struct Terminal: Equatable, Sendable {
             forEachRowTextUnit(
                 in: row,
                 rowIndex: rowIndex,
-                absoluteBase: evictedRowCount,
+                absoluteBase: activeStream.origin,
                 end: Self.projectedCellEnd(
                     in: row,
                     columns: columnCount,
@@ -4853,10 +4893,10 @@ public struct Terminal: Equatable, Sendable {
             let boundary = ProjectionUnit(
                 scalars: ["\n"],
                 start: TextAnchor(
-                    row: evictedRowCount + rowIndex,
+                    row: activeStream.origin + rowIndex,
                     column: Self.projectedCellEnd(in: row, columns: columnCount)
                 ),
-                end: TextAnchor(row: evictedRowCount + rowIndex + 1, column: 0),
+                end: TextAnchor(row: activeStream.origin + rowIndex + 1, column: 0),
                 isHardBoundary: true
             )
             if boundary.start >= range.start,
@@ -4868,8 +4908,8 @@ public struct Terminal: Equatable, Sendable {
     }
 
     private func publicRange(_ range: TextAnchorRange) -> TerminalTextRange? {
-        let base = evictedRowCount
-        let streamCount = historyRowCount + screen.rows.count
+        let base = activeStream.origin
+        let streamCount = projectionRowCount
         guard range.start.row >= base,
               range.end.row >= base,
               range.start.row < base + streamCount,
@@ -4894,7 +4934,7 @@ public struct Terminal: Equatable, Sendable {
     private func normalizedBoundaryPosition(_ position: TerminalTextPosition) -> TextAnchor {
         let row = min(max(position.row, 0), projectionRowCount - 1)
         let column = min(max(position.column, 0), columnCount)
-        return TextAnchor(row: evictedRowCount + row, column: column)
+        return TextAnchor(row: activeStream.origin + row, column: column)
     }
 
     /// Spells the degenerate anchor unit -- one boundary -- that a character gesture and every
@@ -4910,7 +4950,7 @@ public struct Terminal: Equatable, Sendable {
         let row = min(max(position.row, 0), projectionRowCount - 1)
         if isEnd {
             guard position.column > 0 else {
-                return TextAnchor(row: evictedRowCount + row, column: 0)
+                return TextAnchor(row: activeStream.origin + row, column: 0)
             }
             let cell = normalizedCellPosition(TerminalTextPosition(
                 row: row,
@@ -4919,7 +4959,7 @@ public struct Terminal: Equatable, Sendable {
             return anchor(after: cell)
         }
         guard position.column < columnCount else {
-            return TextAnchor(row: evictedRowCount + row, column: columnCount)
+            return TextAnchor(row: activeStream.origin + row, column: columnCount)
         }
         let cell = normalizedCellPosition(TerminalTextPosition(
             row: row,
@@ -4944,7 +4984,7 @@ public struct Terminal: Equatable, Sendable {
         forEachRowTextUnit(
             in: row,
             rowIndex: rowIndex,
-            absoluteBase: evictedRowCount,
+            absoluteBase: activeStream.origin,
             end: Self.projectedCellEnd(
                 in: row,
                 columns: columnCount,
@@ -4966,7 +5006,7 @@ public struct Terminal: Equatable, Sendable {
         lastContentRow: Int
     ) -> ProjectionCursor? {
         let target = normalizedBoundaryPosition(position)
-        var backward = min(max(target.row - evictedRowCount, 0), lastContentRow)
+        var backward = min(max(target.row - activeStream.origin, 0), lastContentRow)
         while backward >= 0 {
             let units = rowTextUnits(in: stream, row: backward, lastContentRow: lastContentRow)
             if let index = units.lastIndex(where: { $0.start <= target }) {
@@ -5045,7 +5085,7 @@ public struct Terminal: Equatable, Sendable {
     private func emptyRange(at position: TerminalTextPosition) -> TerminalTextRange {
         let boundary = normalizedBoundaryPosition(position)
         let publicPosition = TerminalTextPosition(
-            row: boundary.row - evictedRowCount,
+            row: boundary.row - activeStream.origin,
             column: boundary.column
         )
         return TerminalTextRange(start: publicPosition, end: publicPosition)
@@ -5083,14 +5123,14 @@ public struct Terminal: Equatable, Sendable {
     }
 
     private func anchor(before position: CellPosition) -> TextAnchor {
-        TextAnchor(row: evictedRowCount + position.row, column: position.column)
+        TextAnchor(row: activeStream.origin + position.row, column: position.column)
     }
 
     private func anchor(after position: CellPosition) -> TextAnchor {
         let row = activeProjection()[position.row]
         let width = row.cell(at: position.column).kind == .wideHead ? 2 : 1
         return TextAnchor(
-            row: evictedRowCount + position.row,
+            row: activeStream.origin + position.row,
             column: min(columnCount, position.column + width)
         )
     }
@@ -5155,11 +5195,12 @@ public struct Terminal: Equatable, Sendable {
                screen.rows[affected.lowerBound - 1].marginProvenance == .wideWrap
             {
                 affected = (affected.lowerBound - 1)..<affected.upperBound
-            } else if affected.lowerBound == 0,
-                      historyRowCount > 0,
-                      activeDisplayRows.facts(forHistoryRow: historyRowCount - 1).fillsMissingWrapSpacer
-            {
-                invalidateInspection(inScrollbackRow: historyRowCount - 1)
+            } else if affected.lowerBound == 0, activeStream.historyRowCount > 0 {
+                let projector = activeDisplayRows
+                let lastHistoryRow = projector.historyRowCount - 1
+                if projector.facts(forHistoryRow: lastHistoryRow).fillsMissingWrapSpacer {
+                    invalidateInspection(inScrollbackRow: lastHistoryRow)
+                }
             }
         }
         if viewportState == .following {
@@ -5177,17 +5218,23 @@ public struct Terminal: Equatable, Sendable {
     /// combined form records is exactly what the shift representation deletes.
     private mutating func invalidateInspectionState(inViewportRows range: Range<Int>) {
         guard range.isEmpty == false, hasContentInspectionState else { return }
-        let lower = evictedRowCount + historyRowCount + range.lowerBound
-        let upper = evictedRowCount + historyRowCount + range.upperBound - 1
-        invalidateInspection(inAbsoluteRows: lower...upper)
+        let stream = activeStream
+        let gridStart = stream.origin + stream.historyRowCount
+        invalidateInspection(
+            inAbsoluteRows: (gridStart + range.lowerBound)...(gridStart + range.upperBound - 1)
+        )
     }
 
+    /// A retained row is in the active stream only on the primary screen; on the alternate
+    /// screen no anchor can name it, so there is no state to retire.
     private mutating func invalidateInspection(inScrollbackRow row: Int) {
         if viewportState != .following {
             recordFullDamage()
         }
         guard hasContentInspectionState else { return }
-        let absoluteRow = evictedRowCount + row
+        let stream = activeStream
+        guard row < stream.historyRowCount else { return }
+        let absoluteRow = stream.origin + row
         invalidateInspection(inAbsoluteRows: absoluteRow...absoluteRow)
     }
 
@@ -5218,7 +5265,7 @@ public struct Terminal: Equatable, Sendable {
 
     private mutating func clampSelectionToRetainedStream() {
         guard var selection else { return }
-        let lastRow = evictedRowCount + historyRowCount + screen.rows.count - 1
+        let lastRow = activeStream.origin + projectionRowCount - 1
         let lastAnchor = TextAnchor(
             row: lastRow,
             column: Self.projectedCellEnd(in: screen.rows.last!, columns: columnCount)
@@ -5238,7 +5285,9 @@ public struct Terminal: Equatable, Sendable {
     private mutating func handleEviction(of rowCount: Int) {
         guard rowCount > 0 else { return }
         evictedRowCount += rowCount
-        let firstRetained = TextAnchor(row: evictedRowCount, column: 0)
+        // Read after the advance: on the primary screen the origin is the eviction count, and on
+        // the alternate screen it stays put, so no alternate anchor is retired.
+        let firstRetained = TextAnchor(row: activeStream.origin, column: 0)
         if var selection {
             // Only a wholly evicted selection is gone. A partly evicted one clamps whichever
             // of its boundaries fell off -- anchor or focus -- forward to the oldest retained
@@ -5263,13 +5312,14 @@ public struct Terminal: Equatable, Sendable {
         previousTopBeforeReflow: TextAnchor? = nil
     ) {
         guard case let .browsing(anchor) = viewportState else { return }
-        let maximumTop = evictedRowCount + max(0, historyRowCount + screen.rows.count - rowCount)
+        let origin = activeStream.origin
+        let maximumTop = origin + max(0, projectionRowCount - rowCount)
         let clamped = TextAnchor(
-            row: min(max(anchor.row, evictedRowCount), maximumTop),
+            row: min(max(anchor.row, origin), maximumTop),
             column: 0
         )
         let reflowDisplaced = previousTopBeforeReflow.map {
-            $0.row < evictedRowCount || $0.row > maximumTop
+            $0.row < origin || $0.row > maximumTop
         } ?? false
         guard clamped != anchor || reflowDisplaced else { return }
         viewportState = clamped.row == maximumTop
@@ -5323,9 +5373,7 @@ public struct Terminal: Equatable, Sendable {
     public var geometry: TerminalGeometry {
         let projection = scrollProjection
         let windowRows = presentedRowGeometry
-        let cursorStreamRow = isAlternateScreenActive
-            ? screen.cursor.row
-            : historyRowCount + screen.cursor.row
+        let cursorStreamRow = activeStream.historyRowCount + screen.cursor.row
         let cursorWindowRow = cursorStreamRow - projection.topRow
         return TerminalGeometry(
             columns: columnCount,
@@ -5348,9 +5396,7 @@ public struct Terminal: Equatable, Sendable {
     /// Places the visible cursor on the complete narrow or wide span a frame must render.
     public var cursorPlacement: TerminalCursorPlacement? {
         let projection = scrollProjection
-        let cursorStreamRow = isAlternateScreenActive
-            ? screen.cursor.row
-            : historyRowCount + screen.cursor.row
+        let cursorStreamRow = activeStream.historyRowCount + screen.cursor.row
         let cursorWindowRow = cursorStreamRow - projection.topRow
         guard (0..<rowCount).contains(cursorWindowRow),
               let row = viewportStreamRow(at: cursorStreamRow)
@@ -5585,7 +5631,7 @@ public struct Terminal: Equatable, Sendable {
                 // fold's own closure is one more indirect call per cell, on the frame path.
                 if let at {
                     let projectedMargin = cursor == nil
-                        ? projector.missingMargin(projector.facts(forHistoryRow: historyRowCount - 1))
+                        ? projector.missingMargin(projector.facts(forHistoryRow: projector.historyRowCount - 1))
                         : nil
                     body(row) { styleRunBody in
                         guard let readStorageReference else {
