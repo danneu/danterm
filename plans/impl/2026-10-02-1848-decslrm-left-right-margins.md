@@ -247,9 +247,10 @@ replanning, which is less than what nvim's full repaint costs today.
 - [x] 11. fix(terminal): a resize that moves the cursor to another row clears its pending wrap
 - [x] 12. fix(terminal): state sync sends every hyperlink change through the writer, so the pen cannot leak into the alternate paint
 - [x] 13. fix(terminal): a primary height shrink that pushes the cursor's row into scrollback clears its pending wrap
-- [ ] 14. fix(terminal): the pending wrap belongs to the terminal and survives a screen switch, as in xterm
-- [ ] 15. fix(terminal): narrowing the primary below the cursor's column keeps state sync's soft-wrap invariant
-- [ ] 16. perf(terminal): run the deferred PO8 benchmark for entries 2-11 against e381391b and record the verdicts. Measure 8a538a4a, 93894c07, and the final HEAD after entry 11, each against e381391b.
+- [x] 14. fix(terminal): the pending wrap belongs to the terminal and survives a screen switch, as in xterm
+- [ ] 15. fix(terminal): a resize that parks the cursor on row 0 because its row left clears its pending wrap
+- [ ] 16. fix(terminal): narrowing the primary below the cursor's column keeps state sync's soft-wrap invariant
+- [ ] 17. perf(terminal): run the deferred PO8 benchmark for entries 2-11 against e381391b and record the verdicts. Measure 8a538a4a, 93894c07, and the final HEAD after entry 11, each against e381391b.
 
 ## Implementation notes
 
@@ -391,6 +392,36 @@ replanning, which is less than what nvim's full repaint costs today.
   renames the live flag there. `TerminalResizeTests.heightShrinkClampsDisplacedCursor`
   pinned the old behavior (a wrap kept on another row's cell); it now
   expects the wrap cleared.
+- Commit 14: xterm keeps the wrap across every switch except where
+  `references/xterm/util.c#ClearScreen` runs (it calls `ResetWrap`): on 1049
+  entry and on 1047 exit (`charproc.c`, the `srm_OPT_ALTBUF*` cases). 1049
+  exit restores the slot's flag. So `Terminal.swift#clearLiveScreen` clears
+  the wrap, and the switch itself keeps it. A 1047 reset on the primary does
+  nothing in xterm, so it now keeps the wrap too; one alternate-screen test
+  pinned the old clear and now expects the wrap.
+- Commit 14: `withPrimaryScreenInstalled` holds the live wrap aside while it
+  installs an inactive primary, so the primary's resize clears cannot reach
+  the live alternate's wrap. `clampScreenCursorState` and
+  `resizeAlternateState` say whether the cursor kept its place, and the
+  caller clears the live flag only for the live screen.
+- Commit 14: the entry 14 design missed one consequence. The encoder latched
+  the live wrap by reprinting the cell under it, and its precondition said
+  that cell reached the margin. A wrap that crossed a switch sits over any
+  cell, often a blank, so the precondition fired, and a reprint of a blank
+  would turn padding into a space. The encoder now states the wrap with a
+  private key, `OSC 133;S;pending-wrap=1`, like the row-state keys. The
+  replica takes it only at a print right edge, so a program that sends it
+  cannot latch a wrap mid-row. `appendPendingWrap` and its precondition are
+  gone.
+- Commit 14: a wrap from a blank cell gives a soft-wrapped row whose painted
+  cells stop short of the margin. The writer used to reach the next row only
+  through the replica's autowrap, so it rejected that row with the
+  precondition "a projected soft-wrapped row must reach its margin". The row
+  state already carries the wrap claim, so such a row now reaches the next
+  row by CR LF. The exit test that pinned the precondition is now a
+  round-trip test. With the precondition gone, both entry 16 repros no
+  longer crash, and the first round-trips (probed). Entry 16 still has to
+  decide whether that source state is right and pin it with tests.
 
 ### Review findings
 
@@ -553,12 +584,41 @@ Review of 04de7cc6 (entry 11):
     every path that clears the wrap.
   - Add tests for a primary height shrink, for the live cursor and for the
     saved slot. The entry 11 tests cover only the alternate screen.
-- **Entry 15 (major, crash, older than this plan).** Repro: 6x3,
+- **Entry 16 (was 15; major, crash, older than this plan).** Repro: 6x3,
   `CSI 1;3 H`, resize to 2x3, then read `stateSynchronization`. It fails the
   encoder's precondition "a projected soft-wrapped row must reach its
   margin". Second repro: 8x2, `CSI ?47h`, `ああ`, `CSI ?47l`, resize to 3x7.
   Suspected cause: the row holding only the cursor that the refold opens in
   `resizeWidth`.
+
+Review of 21c6a691 (entry 13):
+
+- The reviewer confirmed the reasoning of commit 13: comparing rows from
+  before the resize would be wrong, because displacement and a pull from
+  history move the cursor's row index with its content. The test change in
+  `TerminalResizeTests.heightShrinkClampsDisplacedCursor` is justified.
+- Entry 14 must clear the live flag on resize only for the live screen:
+  while the alternate is live, `resize` still runs `resizeHeight` and
+  `clampScreenCursorState` on the inactive primary. Saved slots keep their
+  own flags, each cleared by its own position. (Done in commit 14.)
+- **Entry 15 (new).** A position parked because its row left keeps no
+  pending wrap. Today only `Terminal.swift#resizeHeight` clears it, in its
+  displacement. The last step of `#resizeWidth`,
+  `max(0, destination.row - viewportStart)`, parks the position but keeps
+  `destination.isPendingWrap`, for both the live cursor and the slot.
+  - Ideal fix: one shared park helper that always clears the wrap, used by
+    both functions for both the live cursor and the slot.
+  - Repro, live (a crash on the precondition "pending wrap must be backed by
+    the cell that reached the margin" before commit 14 removed it): 8x3,
+    `CSI 2;1 H`, `abあc`, `CSI 3;1 H`, `z`, `CSI 1;1 H`, `abcdef`, resize to
+    3x3, then read `stateSynchronization`. The reviewer had to disable the
+    soft-wrap precondition to reach it.
+  - Repro, slot: 8x3, `CSI 2;1 H`, `abcdefgh`, `CSI 3;1 H`, `z`, `CSI 1;1 H`,
+    `abcdef`, `ESC 7`, `CSI 3;2 H`, resize to 3x3, `ESC 8`, `X`. X wraps onto
+    row 1, from a row the slot never latched on.
+  - The old comment on `appendPendingWrap` said "a width change refolds it
+    with that cell on the primary", which is false in the parked case.
+    Commit 14 deleted that function and its comment.
 
 ## Follow Up
 

@@ -1336,7 +1336,6 @@ public struct Terminal: Equatable, Sendable {
     struct ScreenState: Equatable, Sendable {
         var rows: Deque<GridRow>
         var cursor = CellPosition(row: 0, column: 0)
-        var isPendingWrap = false
         var control = ScreenControlState()
         var semanticContent = SemanticContent.output
         var semanticContentClearsAtEndOfLine = false
@@ -1346,9 +1345,9 @@ public struct Terminal: Equatable, Sendable {
         /// Lives on the screen and not on the terminal because cluster recovery calls it from a
         /// `mutating` method once per printed character: on the terminal, that borrow made the
         /// compiler copy the whole terminal per print (`research/39/F2`, `D5`). Everything it
-        /// reads is screen state except the column count, which is terminal-stored and so
-        /// arrives as an argument.
-        func clusterPredecessor(columnCount: Int) -> CellPosition? {
+        /// reads is screen state except the column count and the pending wrap, which are
+        /// terminal-stored and so arrive as arguments.
+        func clusterPredecessor(columnCount: Int, isPendingWrap: Bool) -> CellPosition? {
             guard rows.indices.contains(cursor.row),
                   rows[cursor.row].cells.indices.contains(cursor.column)
             else { return nil }
@@ -1494,6 +1493,10 @@ public struct Terminal: Equatable, Sendable {
     /// explicit budget pass are reported through exactly one path.
     private var historyEvictionsObserved = 0
     private var screen: ScreenState
+    /// The deferred-wrap latch, owned by the terminal next to the live cursor that a screen
+    /// switch carries, as xterm's `do_wrap` lives on its shared `TScreen`. An inactive screen
+    /// holds none by construction; saved DECSC slots keep their own copy.
+    private var isPendingWrap = false
     private var screenOwnership = ScreenOwnership.primaryLive(alternate: nil)
     private var scrollingRectangle: TerminalScrollingRectangle
     private var promptRedrawMode = PromptRedrawMode.full
@@ -1787,6 +1790,7 @@ public struct Terminal: Equatable, Sendable {
             primaryScreenState: primaryScreenState,
             retainedAlternateScreen: retainedAlternateScreenWorthSending,
             screen: screen,
+            isPendingWrap: isPendingWrap,
             isAlternateScreenActive: isAlternateScreenActive,
             scrollingRectangle: scrollingRectangle,
             tabStops: tabStops,
@@ -1848,7 +1852,7 @@ public struct Terminal: Equatable, Sendable {
     /// Mode 47 makes an offscreen grid re-enterable without a clear, so everything the
     /// inactive alternate holds is state a program can bring straight back. What does not
     /// survive re-entry is excluded from the comparison: the switch carries the live cursor
-    /// across and drops pending wrap, so neither can differ observably.
+    /// across, so it cannot differ observably.
     private var retainedAlternateScreenWorthSending: ScreenState? {
         guard case .primaryLive(let alternate) = screenOwnership, var retained = alternate else {
             return nil
@@ -1857,7 +1861,6 @@ public struct Terminal: Equatable, Sendable {
             rows: Deque((0..<rowCount).map { _ in makeBlankRow(columns: columnCount) })
         )
         retained.cursor = pristine.cursor
-        retained.isPendingWrap = pristine.isPendingWrap
         return retained == pristine ? nil : alternate
     }
 
@@ -1974,7 +1977,7 @@ public struct Terminal: Equatable, Sendable {
                 ? TerminalCursor(
                     row: cursorWindowRow,
                     column: screen.cursor.column,
-                    isPendingWrap: screen.isPendingWrap
+                    isPendingWrap: isPendingWrap
                 )
                 : nil,
             selection: selectionRange,
@@ -2560,6 +2563,17 @@ public struct Terminal: Equatable, Sendable {
             default:
                 break
             }
+        }
+        // Latches the pending wrap state sync could not latch by printing: the cell under it
+        // need not be the one that reached the margin. Only at a print right edge, so the latch
+        // keeps meaning "the next print wraps from the margin".
+        if semanticPromptOption("pending-wrap", in: options) == "1",
+           screen.cursor.column == scrollingRectangle.printRightEdge(
+               from: screen.cursor.column,
+               columnCount: columnCount
+           ) - 1
+        {
+            isPendingWrap = true
         }
         if let repeatValue = semanticPromptOption("repeat", in: options) {
             applyRepeatSynchronizationState(repeatValue)
@@ -3147,7 +3161,12 @@ public struct Terminal: Equatable, Sendable {
                 terminal.clearPromptForResizeIfNeeded()
             }
             terminal.resizePrimaryScreen(columns: columns, rows: rows)
-            terminal.clampScreenCursorState(&terminal.screen)
+            if terminal.clampScreenCursorState(
+                &terminal.screen,
+                cursorIsPendingWrap: terminal.isPendingWrap
+            ) == false {
+                terminal.isPendingWrap = false
+            }
         }
         resizeAlternateScreen(columns: columns, rows: rows, oldColumnCount: oldColumnCount)
 
@@ -5426,7 +5445,7 @@ public struct Terminal: Equatable, Sendable {
                 ? TerminalCursor(
                     row: cursorWindowRow,
                     column: screen.cursor.column,
-                    isPendingWrap: screen.isPendingWrap
+                    isPendingWrap: isPendingWrap
                 )
                 : nil
         )
@@ -5891,7 +5910,7 @@ public struct Terminal: Equatable, Sendable {
     mutating func moveCursor(row: Int, column: Int) {
         screen.cursor.row = min(max(row, 0), rowCount - 1)
         screen.cursor.column = min(max(column, 0), columnCount - 1)
-        screen.isPendingWrap = false
+        isPendingWrap = false
         clusterContext = nil
     }
 
@@ -6079,7 +6098,7 @@ public struct Terminal: Equatable, Sendable {
                 // follows its row keeps its pending wrap; one parked on row 0 because its row
                 // left drops it, since the cell it wrapped after went with that row.
                 if screen.cursor.row < displacedCount {
-                    screen.isPendingWrap = false
+                    isPendingWrap = false
                 }
                 if screen.control.savedCursor.position.row < displacedCount {
                     screen.control.savedCursor.isPendingWrap = false
@@ -6195,7 +6214,7 @@ public struct Terminal: Equatable, Sendable {
             TrackedCursor(
                 row: screen.cursor.row,
                 column: screen.cursor.column,
-                isPendingWrap: screen.isPendingWrap
+                isPendingWrap: isPendingWrap
             ),
             TrackedCursor(
                 row: screen.control.savedCursor.position.row,
@@ -6357,7 +6376,7 @@ public struct Terminal: Equatable, Sendable {
             row: max(0, destination.row - viewportStart),
             column: destination.column
         )
-        screen.isPendingWrap = destination.isPendingWrap
+        isPendingWrap = destination.isPendingWrap
         // Stage two: the layout above was decided by the live cursor alone, and the saved slot is
         // mapped through it. A saved row the refold pushed above the viewport is gone from the
         // active area, so it takes the live cursor's off-screen policy: row 0, column kept.
@@ -7850,7 +7869,7 @@ public struct Terminal: Equatable, Sendable {
     }
 
     private mutating func clearPendingMotionState() {
-        screen.isPendingWrap = false
+        isPendingWrap = false
         clusterContext = nil
     }
 
@@ -7881,7 +7900,7 @@ public struct Terminal: Equatable, Sendable {
         screen.control.savedCursor = SavedCursorState(
             position: screen.cursor,
             style: currentStyle,
-            isPendingWrap: screen.isPendingWrap,
+            isPendingWrap: isPendingWrap,
             isOriginMode: modes.isOriginMode,
             isCursorVisible: modes.isCursorVisible,
             cursorShape: modes.cursorShape,
@@ -7915,7 +7934,7 @@ public struct Terminal: Equatable, Sendable {
         modes.isCursorBlinking = screen.control.savedCursor.isCursorBlinking
         charsets = screen.control.savedCursor.charsets
         clusterContext = nil
-        screen.isPendingWrap = restoresPendingWrap
+        isPendingWrap = restoresPendingWrap
     }
 
     private mutating func switchAlternateScreen(
@@ -7936,17 +7955,23 @@ public struct Terminal: Equatable, Sendable {
             if answers.clearsOnExit { clearLiveScreen() }
             swapActiveScreen()
         }
-        clearPendingMotionState()
+        // The pending wrap crosses the switch with the cursor, as in xterm, ghostty,
+        // alacritty, and libvterm; only a clear drops it. The open cluster lives on the grid
+        // left behind.
+        clusterContext = nil
     }
 
     /// Blanks the live grid for a screen switch that says it clears.
     ///
     /// The semantic-content reset belongs to the clear rather than to the switch: a mode that
-    /// clears nothing leaves the grid it arrives on exactly as its last occupant left it.
+    /// clears nothing leaves the grid it arrives on exactly as its last occupant left it. The
+    /// clear also drops the pending wrap, as xterm's `ClearScreen` does on 1049 entry and on
+    /// 1047 exit.
     private mutating func clearLiveScreen() {
         screen.rows = Deque((0..<rowCount).map { _ in
             makeBlankRow(columns: columnCount, styleId: backgroundEraseStyleId())
         })
+        isPendingWrap = false
         screen.semanticContent = .output
         screen.semanticContentClearsAtEndOfLine = false
     }
@@ -7962,10 +7987,6 @@ public struct Terminal: Equatable, Sendable {
     private mutating func swapActiveScreen() {
         viewportNumbering.value &+= 1
         let carriedCursor = screen.cursor
-        // The swap back carries the live cursor in and clears this anyway, so an inactive
-        // screen's pending wrap means nothing. Clearing it on the way out keeps one true: every
-        // pending wrap was latched under the margins now in force, which state sync relies on.
-        screen.isPendingWrap = false
         var ownership = ScreenOwnership.primaryLive(alternate: nil)
         swap(&ownership, &screenOwnership)
         switch ownership {
@@ -7974,12 +7995,10 @@ public struct Terminal: Equatable, Sendable {
                 rows: Deque((0..<rowCount).map { _ in makeBlankRow(columns: columnCount) })
             )
             incoming.cursor = carriedCursor
-            incoming.isPendingWrap = false
             swap(&screen, &incoming)
             screenOwnership = .alternateLive(primary: incoming)
         case .alternateLive(var primary):
             primary.cursor = carriedCursor
-            primary.isPendingWrap = false
             swap(&screen, &primary)
             screenOwnership = .primaryLive(alternate: primary)
         }
@@ -7997,9 +8016,14 @@ public struct Terminal: Equatable, Sendable {
             return body(&self)
         case .alternateLive(var primary):
             ownership = .primaryLive(alternate: nil)
+            // The live pending wrap is the alternate's, so it is held aside with that screen:
+            // the installed primary holds none, and nothing the body does to it can clear it.
+            var liveIsPendingWrap = false
+            swap(&isPendingWrap, &liveIsPendingWrap)
             swap(&screen, &primary)
             let result = body(&self)
             swap(&screen, &primary)
+            isPendingWrap = liveIsPendingWrap
             screenOwnership = .alternateLive(primary: primary)
             return result
         }
@@ -8016,8 +8040,9 @@ public struct Terminal: Equatable, Sendable {
         switch ownership {
         case .primaryLive(var alternate):
             if var alternateState = alternate {
-                resizeAlternateState(
+                _ = resizeAlternateState(
                     &alternateState,
+                    cursorIsPendingWrap: false,
                     columns: columns,
                     rows: rows,
                     oldColumnCount: oldColumnCount
@@ -8028,23 +8053,28 @@ public struct Terminal: Equatable, Sendable {
         case .alternateLive(let primary):
             var alternate = ScreenState(rows: [])
             swap(&alternate, &screen)
-            resizeAlternateState(
+            let keepsPendingWrap = resizeAlternateState(
                 &alternate,
+                cursorIsPendingWrap: isPendingWrap,
                 columns: columns,
                 rows: rows,
                 oldColumnCount: oldColumnCount
             )
             swap(&alternate, &screen)
+            isPendingWrap = isPendingWrap && keepsPendingWrap
             screenOwnership = .alternateLive(primary: primary)
         }
     }
 
+    /// Resizes an alternate grid in place and says whether its cursor could keep a pending
+    /// wrap, which only the caller knows to be live.
     private mutating func resizeAlternateState(
         _ alternate: inout ScreenState,
+        cursorIsPendingWrap: Bool,
         columns: Int,
         rows: Int,
         oldColumnCount: Int
-    ) {
+    ) -> Bool {
         alternate.rows = resizedRectangle(
             alternate.rows,
             columns: columns,
@@ -8052,32 +8082,35 @@ public struct Terminal: Equatable, Sendable {
             clearsSoftWrap: columns != oldColumnCount
         )
         if columns != oldColumnCount {
-            alternate.isPendingWrap = false
             alternate.control.savedCursor.isPendingWrap = false
         }
-        clampScreenCursorState(&alternate)
+        let cursorStays = clampScreenCursorState(&alternate, cursorIsPendingWrap: cursorIsPendingWrap)
+        return columns == oldColumnCount && cursorStays
     }
 
-    /// Clamps a screen's live cursor and saved slot into the resized grid.
+    /// Clamps a screen's cursor and saved slot into the resized grid, and says whether the
+    /// cursor stayed where a pending wrap could still sit.
     ///
     /// A pending wrap stays only where it was latched: on the last column of the same row. A
     /// clamp that moves the position to another row leaves the wrap over a cell that never
-    /// reached the margin, which state sync cannot replay for the live cursor.
-    private func clampScreenCursorState(_ screen: inout ScreenState) {
+    /// reached the margin. The slot's own flag is settled here; the live flag belongs to the
+    /// terminal, so the caller clears it, and only when this screen is the live one.
+    private func clampScreenCursorState(
+        _ screen: inout ScreenState,
+        cursorIsPendingWrap: Bool
+    ) -> Bool {
         let cursorRow = screen.cursor.row
         let savedRow = screen.control.savedCursor.position.row
-        clampPosition(&screen.cursor, isPendingWrap: screen.isPendingWrap, in: screen.rows)
+        clampPosition(&screen.cursor, isPendingWrap: cursorIsPendingWrap, in: screen.rows)
         clampPosition(
             &screen.control.savedCursor.position,
             isPendingWrap: screen.control.savedCursor.isPendingWrap,
             in: screen.rows
         )
-        screen.isPendingWrap = screen.isPendingWrap
-            && screen.cursor.row == cursorRow
-            && screen.cursor.column == columnCount - 1
         screen.control.savedCursor.isPendingWrap = screen.control.savedCursor.isPendingWrap
             && screen.control.savedCursor.position.row == savedRow
             && screen.control.savedCursor.position.column == columnCount - 1
+        return screen.cursor.row == cursorRow && screen.cursor.column == columnCount - 1
     }
 
     private func clampPosition(
@@ -8654,7 +8687,7 @@ public struct Terminal: Equatable, Sendable {
     ) -> Int {
         // A pending single shift applies to exactly one character, so the run cannot carry it:
         // declining costs that one character and the rest of the run re-enters unshifted.
-        guard screen.isPendingWrap == false,
+        guard isPendingWrap == false,
               modes.isInsertMode == false,
               charsets.pendingSingleShift == nil
         else { return 0 }
@@ -8731,7 +8764,7 @@ public struct Terminal: Equatable, Sendable {
     ) -> Int {
         // A pending single shift applies to exactly one character, so the run cannot carry it:
         // declining costs that one character and the rest of the run re-enters unshifted.
-        guard screen.isPendingWrap == false,
+        guard isPendingWrap == false,
               modes.isInsertMode == false,
               charsets.pendingSingleShift == nil
         else { return 0 }
@@ -8821,7 +8854,7 @@ public struct Terminal: Equatable, Sendable {
     ) -> Int {
         // A pending single shift applies to exactly one character, so the run cannot carry it:
         // declining costs that one repeat and the rest of the run re-enters unshifted.
-        guard screen.isPendingWrap == false,
+        guard isPendingWrap == false,
               modes.isInsertMode == false,
               charsets.pendingSingleShift == nil
         else { return 0 }
@@ -8897,7 +8930,7 @@ public struct Terminal: Equatable, Sendable {
             advanceCursorPastWideCell(at: lastHead)
         } else if column + count == edge {
             screen.cursor.column = edge - 1
-            screen.isPendingWrap = true
+            isPendingWrap = true
         } else {
             screen.cursor.column = column + count
         }
@@ -8957,7 +8990,7 @@ public struct Terminal: Equatable, Sendable {
                 screen.rows[row].marginProvenance = .content
             }
             screen.cursor.column = edge - 1
-            screen.isPendingWrap = true
+            isPendingWrap = true
         } else {
             screen.cursor.column = column + count
         }
@@ -9055,7 +9088,7 @@ public struct Terminal: Equatable, Sendable {
         // A mark that joined the open cluster returned above and leaves the shift armed.
         charsets.pendingSingleShift = nil
 
-        if screen.isPendingWrap, modes.isAutoWrapMode {
+        if isPendingWrap, modes.isAutoWrapMode {
             invalidateInspection(inViewportRows: screen.cursor.row..<(screen.cursor.row + 1))
             softWrap()
         }
@@ -9077,7 +9110,7 @@ public struct Terminal: Equatable, Sendable {
     /// Rebuilds segmentation look-behind from the content the cursor immediately follows.
     private mutating func recoverClusterContextFromGridIfNeeded() -> Bool {
         guard clusterContext == nil,
-              let target = screen.clusterPredecessor(columnCount: columnCount)
+              let target = screen.clusterPredecessor(columnCount: columnCount, isPendingWrap: isPendingWrap)
         else { return false }
         let scalars = screen.rows[target.row]
             .scalars(of: screen.rows[target.row].cells[target.column])
@@ -9232,7 +9265,7 @@ public struct Terminal: Equatable, Sendable {
     /// Restricts width changes to the cursor relationship created by uninterrupted printing.
     private func clusterTargetCanChangeWidth(_ target: CellPosition) -> Bool {
         guard target.row == screen.cursor.row else { return false }
-        if screen.isPendingWrap {
+        if isPendingWrap {
             if screen.cursor == target { return true }
             return screen.rows[target.row].cells[target.column].kind == .wideHead
                 && screen.cursor.column == target.column + 1
@@ -9403,7 +9436,7 @@ public struct Terminal: Equatable, Sendable {
 
         let edge = scrollingRectangle.printRightEdge(from: target.column, columnCount: columnCount)
         if screen.cursor.column == edge - 1 {
-            screen.isPendingWrap = false
+            isPendingWrap = false
         } else {
             screen.cursor.column -= 1
         }
@@ -9534,10 +9567,10 @@ public struct Terminal: Equatable, Sendable {
         let edge = scrollingRectangle.printRightEdge(from: head.column, columnCount: columnCount)
         screen.cursor = CellPosition(row: head.row, column: head.column + 1)
         if screen.cursor.column == edge - 1 {
-            screen.isPendingWrap = true
+            isPendingWrap = true
         } else {
             screen.cursor.column += 1
-            screen.isPendingWrap = false
+            isPendingWrap = false
         }
     }
 
@@ -9564,7 +9597,7 @@ public struct Terminal: Equatable, Sendable {
         if advanced, marksWrap {
             screen.rows[screen.cursor.row].semanticPrompt = Self.continuationMark(forLineHead: wrappedMark)
         }
-        screen.isPendingWrap = false
+        isPendingWrap = false
         clusterContext = nil
     }
 

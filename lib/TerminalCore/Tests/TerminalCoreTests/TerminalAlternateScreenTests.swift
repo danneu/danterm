@@ -18,6 +18,34 @@ struct TerminalAlternateScreenTests {
         expectValidGrid(terminal)
     }
 
+    @Test("a pending wrap survives a screen switch, and only a screen clear drops it, as in xterm",
+          arguments: [
+              ("47", true, TerminalCursor(row: 1, column: 1, isPendingWrap: false), "abcdef\nX"),
+              ("1047", true, TerminalCursor(row: 0, column: 5, isPendingWrap: true), "abcdeX"),
+              ("1049", false, TerminalCursor(row: 1, column: 1, isPendingWrap: false), "abcdef\nX"),
+          ])
+    func pendingWrapSurvivesScreenSwitch(
+        mode: String,
+        wrapsOnEntry: Bool,
+        afterExitPrint: TerminalCursor,
+        text: String
+    ) throws {
+        // Intent: the pending wrap belongs to the terminal, next to the cursor a switch
+        //   carries. xterm keeps `do_wrap` on its shared `TScreen`, and only `ClearScreen`
+        //   resets it: on 1049 entry and on 1047 exit. 1049 exit restores the slot's flag
+        //   (`references/xterm/charproc.c`, the `srm_OPT_ALTBUF*` cases).
+        // Why it exists: the switch used to clear it, so `abcdef`, `?47h`, `?47l`, `X`
+        //   overwrote "f" where xterm, ghostty, and alacritty wrap (plan/2026-10-02-1848,
+        //   entry 14).
+        var terminal = try #require(Terminal(columns: 6, rows: 3))
+        terminal.feed(Array("abcdef\u{1B}[?\(mode)h".utf8))
+        #expect(terminal.geometry.cursor == TerminalCursor(row: 0, column: 5, isPendingWrap: wrapsOnEntry))
+
+        terminal.feed(Array("\u{1B}[?\(mode)lX".utf8))
+        #expect(terminal.geometry.cursor == afterExitPrint)
+        #expect(terminal.screenText.hasPrefix(text))
+    }
+
     @Test("1049 clears on every entry under the erase pen and carries the live cursor on exit")
     func mode1049SwitchesAndClears() throws {
         var terminal = try #require(Terminal(columns: 5, rows: 2))
@@ -159,7 +187,7 @@ struct TerminalAlternateScreenTests {
         #expect(terminal.geometry.cursor == TerminalCursor(row: 2, column: 4, isPendingWrap: false))
     }
 
-    @Test("recognized switches clear pending wrap and recover adjacent grid attachment")
+    @Test("a switch with nothing to do keeps pending wrap and recovers adjacent grid attachment")
     func switchSideStateAndUnsupportedMode() throws {
         for sequence in [
             "\u{1B}[?2047h", "\u{1B}[?2047l", "\u{1B}[?1047$h",
@@ -171,9 +199,11 @@ struct TerminalAlternateScreenTests {
             #expect(terminal == expected)
         }
 
+        // xterm's 1047 reset clears and leaves only from the alternate, so on the primary it
+        // keeps `do_wrap` and X wraps (plan/2026-10-02-1848, entry 14).
         var pending = try #require(Terminal(columns: 2, rows: 2))
         pending.feed(Array("AB\u{1B}[?1047lX".utf8))
-        #expect(pending.screenText == "AX\n  ")
+        #expect(pending.screenText == "AB\nX ")
 
         var cluster = try #require(Terminal(columns: 3, rows: 1))
         cluster.feed(Array("A\u{200D}\u{1B}[?1047l\u{0301}".utf8))

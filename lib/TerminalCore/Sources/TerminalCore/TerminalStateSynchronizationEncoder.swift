@@ -18,6 +18,8 @@ struct TerminalStateSynchronizationEncoder {
         /// it would show or restore something a never-entered screen would not.
         let retainedAlternateScreen: Terminal.ScreenState?
         let screen: Terminal.ScreenState
+        /// The terminal's pending wrap, which belongs to the live screen's cursor.
+        let isPendingWrap: Bool
         let isAlternateScreenActive: Bool
         let scrollingRectangle: TerminalScrollingRectangle
         let tabStops: BitSet
@@ -144,7 +146,7 @@ struct TerminalStateSynchronizationEncoder {
         )
 
         // Strictly before the primary's own reconstruction: this replay switches screens, which
-        // carries the live cursor across and drops pending wrap, and it paints an offscreen grid
+        // carries the live cursor and its pending wrap across, and it paints an offscreen grid
         // with a neutral pen and neutral wrap, origin, and insert modes. Ordered after the
         // primary's reconstruction it would silently undo it.
         if let retained = input.retainedAlternateScreen {
@@ -152,7 +154,12 @@ struct TerminalStateSynchronizationEncoder {
         }
 
         let primaryState = primaryScreenState
-        appendControlState(for: primaryState, includeReplyEmittingModes: true, to: &writer)
+        appendControlState(
+            for: primaryState,
+            isPendingWrap: isAlternateScreenActive ? false : input.isPendingWrap,
+            includeReplyEmittingModes: true,
+            to: &writer
+        )
 
         if isAlternateScreenActive {
             writer.append("\u{1B}[0m")
@@ -171,7 +178,12 @@ struct TerminalStateSynchronizationEncoder {
             // The saved-cursor replay changes live cursor modes, so restore the shared modes.
             // A mode whose set emits a reply already holds its right value from the primary's
             // reconstruction, and re-emitting it would put a second reply on the wire.
-            appendControlState(for: screen, includeReplyEmittingModes: false, to: &writer)
+            appendControlState(
+                for: screen,
+                isPendingWrap: input.isPendingWrap,
+                includeReplyEmittingModes: false,
+                to: &writer
+            )
         }
 
         writer.append(promptRedrawSequence)
@@ -245,6 +257,7 @@ struct TerminalStateSynchronizationEncoder {
 
     private func appendControlState(
         for targetScreen: Terminal.ScreenState,
+        isPendingWrap: Bool,
         includeReplyEmittingModes: Bool,
         to writer: inout StateSynchronizationWriter
     ) {
@@ -275,10 +288,8 @@ struct TerminalStateSynchronizationEncoder {
             originMode: modes.isOriginMode,
             columnOrigin: liveColumnOrigin
         ))
-        if targetScreen.isPendingWrap {
-            appendLivePendingWrap(in: targetScreen, columnOrigin: liveColumnOrigin, to: &writer)
-            writer.append(styleSequence(currentStyle))
-            writer.setHyperlink(hyperlinkPen.flatMap { hyperlinkTargets[$0] })
+        if isPendingWrap {
+            appendLivePendingWrap(at: targetScreen.cursor, to: &writer)
         }
         appendSemanticState(targetScreen, to: &writer)
         writer.appendRowState(targetScreen.rows[targetScreen.cursor.row])
@@ -289,7 +300,7 @@ struct TerminalStateSynchronizationEncoder {
     /// Mode 47 is the only switch that neither saves the cursor nor clears a grid, which is
     /// exactly what painting an offscreen grid needs. Only what survives re-entry is worth
     /// sending -- the rows, the DECSC slot, the Kitty keyboard stack, and the semantic state --
-    /// because the switch back carries the live cursor and drops pending wrap. Every live mode
+    /// because the switch back carries the live cursor and pending wrap. Every live mode
     /// this disturbs is restored by the primary's reconstruction, which follows it.
     private func appendRetainedAlternateScreen(
         _ retained: Terminal.ScreenState,
@@ -414,7 +425,12 @@ struct TerminalStateSynchronizationEncoder {
         writer.append("\u{1B}[" + TerminalSettingReport.setLeftAndRightMargins(0..<(rightColumn + 1)))
     }
 
-    /// Latches the live cursor's pending wrap, which the source's margins may no longer explain.
+    /// Latches the live cursor's pending wrap with the `pending-wrap` state key.
+    ///
+    /// The cell under the wrap need not be the one that reached the margin: the wrap belongs to
+    /// the terminal and crosses a screen switch with the cursor, as in xterm, so it can sit over
+    /// any cell of the screen it arrives on. A reprint could not latch it without changing that
+    /// cell, so the key states it. The replica takes it only at a print right edge.
     ///
     /// Resetting mode 69 keeps the cursor and its pending wrap, so a pending wrap latched at a
     /// right margin can outlive that margin. The replica then latches it under margins of its
@@ -422,74 +438,35 @@ struct TerminalStateSynchronizationEncoder {
     /// full-width rectangle, and only a full-width rectangle needs it: narrowing the margins
     /// homes the cursor, so any pending wrap under narrow margins was latched under them.
     private func appendLivePendingWrap(
-        in targetScreen: Terminal.ScreenState,
-        columnOrigin: Int,
+        at cursor: Terminal.CellPosition,
         to writer: inout StateSynchronizationWriter
     ) {
-        let column = targetScreen.cursor.column
-        let latchesUnderSourceMargins = column
-            == scrollingRectangle.printRightEdge(from: column, columnCount: columnCount) - 1
+        let latchesUnderSourceMargins = cursor.column
+            == scrollingRectangle.printRightEdge(from: cursor.column, columnCount: columnCount) - 1
         guard latchesUnderSourceMargins == false else {
-            appendPendingWrap(
-                at: targetScreen.cursor,
-                in: targetScreen,
-                originMode: modes.isOriginMode,
-                columnOrigin: columnOrigin,
-                to: &writer
-            )
+            writer.append(pendingWrapSequence)
             return
         }
         precondition(
             scrollingRectangle.isFullWidth(columnCount: columnCount),
             "a pending wrap under narrowed margins must have latched at them"
         )
-        appendLatchingMargins(rightColumn: column, to: &writer)
-        appendPendingWrap(
-            at: targetScreen.cursor,
-            in: targetScreen,
+        appendLatchingMargins(rightColumn: cursor.column, to: &writer)
+        writer.append(cursorPosition(
+            row: cursor.row,
+            column: cursor.column,
             originMode: modes.isOriginMode,
-            columnOrigin: 0,
-            to: &writer
-        )
+            columnOrigin: 0
+        ))
+        writer.append(pendingWrapSequence)
         writer.append(decPrivateModeSequence(.leftRightMargins, enabled: false))
         if modes.isLeftRightMarginMode {
             writer.append(decPrivateModeSequence(.leftRightMargins, enabled: true))
         }
     }
 
-    /// Latches the live cursor's pending wrap by reprinting the cell it wrapped after.
-    ///
-    /// The live screen is painted by now, so only that same cell can latch without changing
-    /// the grid. It is always there: every operation that changes the cell under a live pending
-    /// wrap also clears the wrap, and a screen switch clears it on both screens. A resize keeps it
-    /// only on the cell it wrapped after: a width change refolds it with that cell on the primary
-    /// (`Terminal.swift#resizeWidth`) and clears it on the alternate (`#resizeAlternateState`),
-    /// a primary height shrink clears it when the cursor's row leaves for history
-    /// (`#resizeHeight`), and the final clamp clears it when it moves the cursor to another row
-    /// or off the last column (`#clampScreenCursorState`). A saved slot has no such guarantee,
-    /// which is why `appendSavedCursor` latches before the paint.
-    private func appendPendingWrap(
-        at position: Terminal.CellPosition,
-        in targetScreen: Terminal.ScreenState,
-        originMode: Bool,
-        columnOrigin: Int,
-        to writer: inout StateSynchronizationWriter
-    ) {
-        let addressedColumn = targetScreen.rows[position.row].cell(at: position.column).kind
-            == .wideTail ? position.column - 1 : position.column
-        let cell = targetScreen.rows[position.row].cell(at: addressedColumn)
-        guard cell.kind == .narrow || cell.kind == .wideHead else {
-            preconditionFailure("pending wrap must be backed by the cell that reached the margin")
-        }
-        writer.append(cursorPosition(
-            row: position.row,
-            column: addressedColumn,
-            originMode: originMode,
-            columnOrigin: columnOrigin
-        ))
-        writer.append(styleSequence(style(for: cell.styleId)))
-        writer.setHyperlink(cell.hyperlinkId.flatMap { hyperlinkTargets[$0] })
-        writer.append(Array(String(describing: targetScreen.rows[position.row].scalars(of: cell)).utf8))
+    private var pendingWrapSequence: String {
+        "\u{1B}]133;S;pending-wrap=1\u{7}"
     }
 
     private func appendModes(
@@ -751,13 +728,12 @@ struct TerminalStateSynchronizationEncoder {
                         column += 1
                     }
                 }
-                if row.isSoftWrapped {
-                    precondition(
-                        row.cell(at: encoder.columnCount - 1).kind == .spacerHead
-                            || cursorReachedMargin,
-                        "a projected soft-wrapped row must reach its margin"
-                    )
-                }
+                // The row state below carries the wrap claim itself, so the paint needs the
+                // replica's own autowrap only to reach the next row. A soft-wrapped row whose
+                // painted cells stop short of the margin -- a pending wrap that crossed a screen
+                // switch can wrap from a blank cell -- reaches it with CR LF instead.
+                let wrapsIntoNextRow = row.isSoftWrapped
+                    && (row.cell(at: encoder.columnCount - 1).kind == .spacerHead || cursorReachedMargin)
                 appendRowState(sourceRow)
                 if let deferredWideHead {
                     let next = deferredWideHead.cell
@@ -766,7 +742,7 @@ struct TerminalStateSynchronizationEncoder {
                     append(Array(String(describing: deferredWideHead.row.scalars(of: next)).utf8))
                 }
                 setHyperlink(nil)
-                if rowIndex + 1 < rows.count, row.isSoftWrapped == false {
+                if rowIndex + 1 < rows.count, wrapsIntoNextRow == false {
                     setStyle(TerminalStyle(), encoder: encoder)
                     append("\r\n")
                 }

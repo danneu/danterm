@@ -100,7 +100,7 @@ struct TerminalStateSynchronizationTests {
         // Why it exists: mode 47 re-enters a retained grid without clearing it, so what an
         //   earlier program left there is content a later one can bring straight back. The
         //   busy primary here is what fails a replay ordered after the primary's own
-        //   reconstruction: the switch carries the live cursor and drops pending wrap.
+        //   reconstruction: the switch carries the live cursor and its pending wrap.
         // Scenario: a full-screen program draws prompt-owned rows, saves a cursor, and leaves;
         //   the shell beneath it resumes with a loaded pen, origin mode, and a pending wrap.
         var source = try #require(Terminal(columns: 8, rows: 3))
@@ -783,6 +783,52 @@ struct TerminalStateSynchronizationTests {
         expectObservableState(replica, equals: source, phase: "printed with the pen")
     }
 
+    @Test("a pending wrap that crosses a screen switch round-trips", arguments: [
+        "abcdef\u{1B}[?47h",
+        "abcdef\u{1B}[?1049h",
+        "abcdef\u{1B}[?47h\u{1B}[?47l",
+        "abcdef\u{1B}[?1049h\u{1B}[?1049l",
+        "\u{1B}[?47hxyz\u{1B}[?47labcdef\u{1B}[?47h",
+        "abcdef\u{1B}[?47hX",
+        "abcdef\u{1B}[?1049hX",
+    ])
+    func pendingWrapAcrossScreenSwitchRoundTrips(input: String) throws {
+        // Intent: the replica holds the source's pending wrap after a switch, though the cell
+        //   under it on the live screen never reached the margin, and the row that wrap then
+        //   marks soft-wrapped round-trips too (plan/2026-10-02-1848, entry 14).
+        var source = try #require(Terminal(columns: 6, rows: 3))
+        source.feed(Array(input.utf8))
+        var replica = try replicate(source)
+        expectObservableState(replica, equals: source, phase: "synchronized")
+
+        let print = Array("Y".utf8)
+        source.feed(print)
+        replica.feed(print)
+        expectObservableState(replica, equals: source, phase: "printed")
+    }
+
+    @Test("a resize that pushes the inactive primary's cursor row into history keeps the live wrap",
+          arguments: ["47", "1049"])
+    func inactivePrimaryShrinkKeepsLiveAlternateWrap(mode: String) throws {
+        // Intent: a resize clears the terminal's pending wrap only for the live screen's
+        //   cursor. The inactive primary's cursor row leaving for history says nothing about
+        //   the alternate's wrap (plan/2026-10-02-1848, entry 14).
+        // Why it exists: once the flag left the screens, the primary's resize clears could
+        //   reach the live alternate's wrap.
+        var source = try #require(Terminal(columns: 6, rows: 5))
+        source.feed(Array("\u{1B}[5;1Hx\u{1B}[1;1H\u{1B}[?\(mode)habcdef".utf8))
+        source.resize(columns: 6, rows: 3)
+        #expect(source.geometry.cursor == TerminalCursor(row: 0, column: 5, isPendingWrap: true))
+        var replica = try replicate(source)
+        expectObservableState(replica, equals: source, phase: "synchronized")
+
+        let print = Array("Y".utf8)
+        source.feed(print)
+        replica.feed(print)
+        #expect(source.geometry.cursor == TerminalCursor(row: 1, column: 1, isPendingWrap: false))
+        expectObservableState(replica, equals: source, phase: "printed")
+    }
+
     @Test("a primary height shrink that pushes a cursor's row into history clears its pending wrap", arguments: [
         ("\u{1B}[3;1Hghijk\u{1B}[5;1Hx\u{1B}[1;1Habcdef", ""),
         ("abcdef\u{1B}7\u{1B}[5;1Hx", "\u{1B}8"),
@@ -868,26 +914,32 @@ struct TerminalStateSynchronizationTests {
             _ = source.stateSynchronization
         }
     }
-
-    @Test("a projected soft wrap that stops before the margin cannot be synchronized")
-    func rejectsSoftWrapThatCannotReachItsMargin() async {
-        // Intent: reject a soft-wrapped projected row whose bytes cannot position the replica at
-        //   the margin before the following row begins.
-        // Why it exists: accepting that shape silently shifts every following serialized row.
-        // Scenario: public terminal input combines wraps, erases, and line feeds into the invalid
-        //   row shape, then state synchronization observes the invariant violation.
-        await #expect(processExitsWith: .failure) {
-            guard var source = Terminal(columns: 4, rows: 3) else { return }
-            source.feed(Array(
-                "\u{1B}[4G\u{754C}\u{1B}[2K\u{754C}\r\n\u{1B}[K"
-                    .appending("\u{1B}[4Ga\u{1B}[2K\u{1B}[2K\u{1B}[K\r\n\u{1B}[K")
-                    .appending("\u{1B}[2G\u{754C}\u{754C}\r\naZ\u{754C}Z\r\na\u{1B}[2K")
-                    .utf8
-            ))
-            _ = source.stateSynchronization
-        }
-    }
     #endif
+
+    @Test("a projected soft wrap that stops before the margin round-trips")
+    func softWrapThatStopsBeforeItsMarginRoundTrips() throws {
+        // Intent: a soft-wrapped row whose painted cells stop short of the margin reaches the
+        //   next row by CR LF, and its row state carries the wrap claim.
+        // Why it exists: the writer used to reach the next row only by autowrap, so it
+        //   rejected this shape with a precondition. A pending wrap that crosses a screen
+        //   switch can now wrap from a blank cell, so the shape is ordinary
+        //   (plan/2026-10-02-1848, entry 14).
+        // Scenario: the public input that used to trip that precondition.
+        var source = try #require(Terminal(columns: 4, rows: 3))
+        source.feed(Array(
+            "\u{1B}[4G\u{754C}\u{1B}[2K\u{754C}\r\n\u{1B}[K"
+                .appending("\u{1B}[4Ga\u{1B}[2K\u{1B}[2K\u{1B}[K\r\n\u{1B}[K")
+                .appending("\u{1B}[2G\u{754C}\u{754C}\r\naZ\u{754C}Z\r\na\u{1B}[2K")
+                .utf8
+        ))
+        var replica = try replicate(source)
+        expectObservableState(replica, equals: source, phase: "synchronized")
+
+        let print = Array("YY".utf8)
+        source.feed(print)
+        replica.feed(print)
+        expectObservableState(replica, equals: source, phase: "printed")
+    }
 
     @Test("state bytes preserve a stale wrap claim")
     func reconstructsStaleWrapClaim() throws {
