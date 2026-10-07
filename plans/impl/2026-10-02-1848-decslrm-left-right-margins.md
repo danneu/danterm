@@ -248,7 +248,7 @@ replanning, which is less than what nvim's full repaint costs today.
 - [x] 12. fix(terminal): state sync sends every hyperlink change through the writer, so the pen cannot leak into the alternate paint
 - [x] 13. fix(terminal): a primary height shrink that pushes the cursor's row into scrollback clears its pending wrap
 - [x] 14. fix(terminal): the pending wrap belongs to the terminal and survives a screen switch, as in xterm
-- [ ] 15. fix(terminal): a resize that parks the cursor on row 0 because its row left clears its pending wrap
+- [x] 15. fix(terminal): a resize that parks the cursor on row 0 because its row left clears its pending wrap
 - [ ] 16. fix(terminal): narrowing the primary below the cursor's column keeps state sync's soft-wrap invariant
 - [ ] 17. perf(terminal): run the deferred PO8 benchmark for entries 2-11 against e381391b and record the verdicts. Measure 8a538a4a, 93894c07, and the final HEAD after entry 11, each against e381391b.
 
@@ -422,6 +422,14 @@ replanning, which is less than what nvim's full repaint costs today.
   round-trip test. With the precondition gone, both entry 16 repros no
   longer crash, and the first round-trips (probed). Entry 16 still has to
   decide whether that source state is right and pin it with tests.
+- Commit 15: `Terminal.swift#parked` is the one off-screen policy for both
+  resize legs, the live cursor and the slot: a position whose row stayed
+  follows it with its wrap, and one whose row left parks on row 0 with its
+  column and no wrap. Entry 14's live-screen rule holds because the live
+  flag is held aside while an inactive primary is installed. The test uses
+  `abcd` in place of the review's `abあc`: with the wide character the
+  round trip also diverges in a history row, which is FU8 and also fails at
+  HEAD before this commit.
 
 ### Review findings
 
@@ -631,6 +639,12 @@ Review of 21c6a691 (entry 13):
   `ab`, `CSI 4 G`, `ab界`, `ESC 8`, `界`, then sync. Screen text matches
   (`"ab界b \n界    \n      "`), but the replica's cell geometry differs.
   This predates the plan: it diverges at e381391b too.
+- [ ] FU8. State sync turns a wide-wrap spacer head in a refolded history
+  row into padding. Probe, 8x3: `CSI 2;1 H`, `abあc`, `CSI 3;1 H`, `z`,
+  `CSI 1;1 H`, `abcdef`, resize to 3x3, then sync. The source's history row
+  "ab" ends in a spacer head before あ, but the replica's ends in padding,
+  so geometry, row structure, and that cell differ. Seen at dcb43e34,
+  before commit 15.
 
 ## Out of scope findings
 

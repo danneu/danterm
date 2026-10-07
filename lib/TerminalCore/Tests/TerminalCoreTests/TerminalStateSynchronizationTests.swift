@@ -829,6 +829,31 @@ struct TerminalStateSynchronizationTests {
         expectObservableState(replica, equals: source, phase: "printed")
     }
 
+    @Test("a width change that parks a cursor on row 0 because its row left clears its pending wrap", arguments: [
+        // The review's live repro prints `abあc` on row 2; a narrow row keeps this test off
+        // FU8's spacer divergence in the refolded history row.
+        ("\u{1B}[2;1Habcd\u{1B}[3;1Hz\u{1B}[1;1Habcdef", ""),
+        ("\u{1B}[2;1Habcdefgh\u{1B}[3;1Hz\u{1B}[1;1Habcdef\u{1B}7\u{1B}[3;2H", "\u{1B}8"),
+    ])
+    func widthChangeThatParksTheCursorClearsItsPendingWrap(input: String, restore: String) throws {
+        // Intent: the refold parks a cursor or saved slot whose row it pushed above the
+        //   viewport on row 0, and the wrap does not go with it: the next print lands on row 0
+        //   instead of wrapping from a row the wrap was never latched on.
+        // Why it exists: the width leg kept the wrap where the height leg already dropped it
+        //   (plan/2026-10-02-1848, entry 15, from the review of 21c6a691).
+        var source = try #require(Terminal(columns: 8, rows: 3))
+        source.feed(Array(input.utf8))
+        source.resize(columns: 3, rows: 3)
+        var replica = try replicate(source)
+        expectObservableState(replica, equals: source, phase: "synchronized")
+
+        let print = Array("\(restore)X".utf8)
+        source.feed(print)
+        replica.feed(print)
+        #expect(source.geometry.cursor?.row == 0)
+        expectObservableState(replica, equals: source, phase: "printed")
+    }
+
     @Test("a primary height shrink that pushes a cursor's row into history clears its pending wrap", arguments: [
         ("\u{1B}[3;1Hghijk\u{1B}[5;1Hx\u{1B}[1;1Habcdef", ""),
         ("abcdef\u{1B}7\u{1B}[5;1Hx", "\u{1B}8"),

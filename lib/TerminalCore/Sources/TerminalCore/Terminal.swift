@@ -6073,6 +6073,23 @@ public struct Terminal: Equatable, Sendable {
         GridCell(styleId: internStyle(TerminalStyle(background: style(for: cell.styleId).background)))
     }
 
+    /// Maps a position through a resize that removed `count` rows above the screen, the one
+    /// off-screen policy for the live cursor and the saved slot in both resize legs.
+    ///
+    /// A position whose row stayed follows it and keeps its pending wrap. One whose row left
+    /// parks on row 0 with its column kept, and drops the wrap: the cell it wrapped after left
+    /// with that row, so a print would wrap from a row it never latched on.
+    private static func parked(
+        _ position: CellPosition,
+        isPendingWrap: Bool,
+        removingRowsAbove count: Int
+    ) -> (CellPosition, Bool) {
+        guard position.row < count else {
+            return (CellPosition(row: position.row - count, column: position.column), isPendingWrap)
+        }
+        return (CellPosition(row: 0, column: position.column), false)
+    }
+
     private mutating func resizeHeight(to newRowCount: Int) {
         if newRowCount < rowCount {
             // Text-blank rows go first, whatever their paint, and the trim stops at the cursor
@@ -6093,21 +6110,17 @@ public struct Terminal: Equatable, Sendable {
                 appendToScrollback(screen.rows.prefix(displacedCount))
                 screen.rows.removeFirst(displacedCount)
                 // The saved slot is a passenger: it takes the displacement the live cursor takes,
-                // and the same off-screen policy (row 0, column kept) when its row left the
-                // active area, so DECRC still lands on the text DECSC saved. A position that
-                // follows its row keeps its pending wrap; one parked on row 0 because its row
-                // left drops it, since the cell it wrapped after went with that row.
-                if screen.cursor.row < displacedCount {
-                    isPendingWrap = false
-                }
-                if screen.control.savedCursor.position.row < displacedCount {
-                    screen.control.savedCursor.isPendingWrap = false
-                }
-                func displaced(_ row: Int) -> Int {
-                    row < displacedCount ? 0 : row - displacedCount
-                }
-                screen.cursor.row = displaced(screen.cursor.row)
-                screen.control.savedCursor.position.row = displaced(screen.control.savedCursor.position.row)
+                // and the same off-screen policy, so DECRC still lands on the text DECSC saved.
+                (screen.cursor, isPendingWrap) = Self.parked(
+                    screen.cursor,
+                    isPendingWrap: isPendingWrap,
+                    removingRowsAbove: displacedCount
+                )
+                (screen.control.savedCursor.position, screen.control.savedCursor.isPendingWrap) = Self.parked(
+                    screen.control.savedCursor.position,
+                    isPendingWrap: screen.control.savedCursor.isPendingWrap,
+                    removingRowsAbove: displacedCount
+                )
                 enforceScrollbackBudget()
             }
         } else {
@@ -6372,19 +6385,19 @@ public struct Terminal: Equatable, Sendable {
 
         columnCount = newColumnCount
         screen.rows = Deque(rebuiltRows[viewportStart..<(viewportStart + rowCount)])
-        screen.cursor = CellPosition(
-            row: max(0, destination.row - viewportStart),
-            column: destination.column
+        (screen.cursor, isPendingWrap) = Self.parked(
+            CellPosition(row: destination.row, column: destination.column),
+            isPendingWrap: destination.isPendingWrap,
+            removingRowsAbove: viewportStart
         )
-        isPendingWrap = destination.isPendingWrap
         // Stage two: the layout above was decided by the live cursor alone, and the saved slot is
         // mapped through it. A saved row the refold pushed above the viewport is gone from the
-        // active area, so it takes the live cursor's off-screen policy: row 0, column kept.
-        screen.control.savedCursor.position = CellPosition(
-            row: max(0, savedDestination.row - viewportStart),
-            column: savedDestination.column
+        // active area, so it takes the live cursor's off-screen policy.
+        (screen.control.savedCursor.position, screen.control.savedCursor.isPendingWrap) = Self.parked(
+            CellPosition(row: savedDestination.row, column: savedDestination.column),
+            isPendingWrap: savedDestination.isPendingWrap,
+            removingRowsAbove: viewportStart
         )
-        screen.control.savedCursor.isPendingWrap = savedDestination.isPendingWrap
 
         // Whatever the refold pushed above the viewport scrolled off, so it is admitted exactly
         // as it would have been had it scrolled off one row at a time.
