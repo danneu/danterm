@@ -821,10 +821,10 @@ public final class TerminalPaneSessionController {
         )
     }
 
-    /// The cached snapshot's absolute (eviction-corrected) viewport top row, so the
-    /// delivery-shape sampler can read scrolled lines per publish as a delta.
-    public var absoluteViewportTopRow: Int {
-        cachedTerminal.absoluteViewportTopRow
+    /// The cached snapshot's viewport position, so the delivery-shape sampler can read
+    /// scrolled lines per publish as a delta within one row numbering.
+    public var viewportPosition: TerminalViewportPosition {
+        cachedTerminal.viewportPosition
     }
 
     /// Returns the latest cached line structure without crossing the host actor boundary.

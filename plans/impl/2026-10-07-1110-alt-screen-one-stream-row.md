@@ -155,12 +155,38 @@ primary history is not in the stream.
 - Search keeps `evictedRowCount`: it is off on the alt screen, so its origin is always the
   primary one. The width-change anchor restatement keeps it too, because it runs only with the
   primary screen installed, and an alt-screen resize clears inspection state first.
+- C2 makes the sampler jump impossible rather than resetting a baseline on a switch.
+  `TerminalViewportPosition` (`TerminalGeometry.swift`) pairs `absoluteViewportTopRow` with a
+  row-numbering identity. `Terminal.swift#swapActiveScreen` and `Terminal.swift#hardReset`
+  start a new numbering. `rowsAdvanced(since:)` returns nil across numberings, so no consumer
+  can subtract rows from two numberings. The sampler counts that publish as zero lines. The
+  hard-reset clamp it used to rely on is gone; it still clamps a backward move from browsing.
+  A sampler-side baseline reset keyed to `isAlternateScreenActive` was rejected. It would
+  miss a hard reset and an exit followed by a re-entry between two publishes, and every new
+  consumer of the absolute row would have to repeat it.
+- `scripts/terminal-backend-boundary-lint.sh` now allows `TerminalDeliveryShapeSampler.swift`
+  to import `TerminalCore`, so the sampler holds the engine's position value and its rule
+  directly. The other option kept the boundary but moved the sampler's baseline into
+  `SwiftTerminalSessionView`, and left the sampler's own test unable to cover the rule.
 
 ## Follow Up
 
-- [ ] FU1. Reset the delivery sampler's top-row baseline on a screen switch
+- [x] FU1. Reset the delivery sampler's top-row baseline on a screen switch
   so entering or leaving the alt screen does not count lines (OOS3).
+- [ ] FU2. Amend docs/design/2026-08-06-swift-terminal-engine.md (E1/E3 or a new G-row) to
+  state that on the alternate screen, selection, word/line lookup, links and Select All
+  address the alternate grid alone, while full-history inspection keeps primary history
+  before it. Cite this plan. Guards against someone "fixing" selectAll to match
+  fullHistoryText again.
+
+## Out of scope findings
+
+- Terminal.swift#viewportCells still branches on isAlternateScreenActive for
+  paneRowsOrigin; it could derive it as historyRowCount - activeStream.historyRowCount +
+  scrollProjection.topRow, leaving activeStream as the only reader of the screen flag for
+  stream shape.
 
 ## Commit progress
 
 - [x] C1. fix(terminal): keep primary history out of the alternate screen's active stream
+- [x] C2. fix(terminal): reset the delivery sampler's top-row baseline on a screen switch (FU1, OOS3)

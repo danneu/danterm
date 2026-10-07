@@ -6,11 +6,12 @@
 // real child process.
 //
 // Not a general metrics facility, per the rule TerminalFrameRateSampler set:
-// this instrument owns one question. It reads the absolute viewport top row the
-// engine already keeps, diffs it per publish, and writes a line per elapsed
-// window. A second question wants its own instrument, not a field on this one.
+// this instrument owns one question. It reads the viewport position the engine
+// already keeps, diffs it per publish, and writes a line per elapsed window. A
+// second question wants its own instrument, not a field on this one.
 import Foundation
 import PrivateFile
+import TerminalCore
 
 /// Appends one JSON line per sampling window carrying a scrolled-lines-per-publish
 /// histogram, so an external script can read the live delivery shape off a pane.
@@ -51,7 +52,7 @@ final class TerminalDeliveryShapeSampler {
     private var isDeliveryBaselineSet = false
     /// Nil until the first publish supplies a position, so the first frame after
     /// launch contributes no delta measured against an arbitrary zero.
-    private var lastAbsoluteTopRow: Int?
+    private var lastViewportPosition: TerminalViewportPosition?
     private var publishes = 0
     private var fullDamagePublishes = 0
     private var scrolledLines = 0
@@ -90,7 +91,7 @@ final class TerminalDeliveryShapeSampler {
     }
 
     func recordPublish(
-        absoluteViewportTopRow: Int,
+        viewportPosition: TerminalViewportPosition,
         isFullDamage: Bool,
         damagedRowCount: Int,
         deliveryCount: UInt64,
@@ -99,10 +100,13 @@ final class TerminalDeliveryShapeSampler {
         publishes += 1
         if isFullDamage { fullDamagePublishes += 1 }
         self.gridRows = gridRows
-        // A hard reset restarts the absolute counter and browsing can move it
-        // backward; neither is a scroll, so negative deltas contribute zero.
-        let lines = lastAbsoluteTopRow.map { max(0, absoluteViewportTopRow - $0) } ?? 0
-        lastAbsoluteTopRow = absoluteViewportTopRow
+        // A screen switch or a hard reset starts a new row numbering, which has no
+        // delta to the old one, so that publish counts zero lines. Browsing can move
+        // the window backward; that is not a scroll either, so it counts zero too.
+        let lines = lastViewportPosition
+            .flatMap { viewportPosition.rowsAdvanced(since: $0) }
+            .map { max(0, $0) } ?? 0
+        lastViewportPosition = viewportPosition
         scrolledLines += lines
         let bucket = Self.bucketUpperBounds.firstIndex { lines <= $0 }
             ?? Self.bucketUpperBounds.count

@@ -314,6 +314,35 @@ public struct TerminalScrollProjection: Equatable, Sendable {
     }
 }
 
+/// Places the viewport's top row in one row numbering, so a consumer can measure how far the
+/// window moved between two samples without ever subtracting rows that count in different
+/// numberings.
+///
+/// A screen switch and a hard reset each start a new numbering: the primary and alternate
+/// screens count their rows from different origins, and a hard reset restarts the eviction
+/// count. `rowsAdvanced(since:)` refuses to compare across that boundary, which is what keeps
+/// a switch from reading as a whole history of scrolled lines.
+public struct TerminalViewportPosition: Equatable, Sendable {
+    /// Opaque identity of the row numbering `absoluteTopRow` counts in.
+    public let numbering: UInt64
+
+    /// The top row in absolute, eviction-corrected coordinates within `numbering`.
+    public let absoluteTopRow: Int
+
+    /// Creates a position; test doubles use it to stand in for a live terminal.
+    public init(numbering: UInt64, absoluteTopRow: Int) {
+        self.numbering = numbering
+        self.absoluteTopRow = absoluteTopRow
+    }
+
+    /// Signed rows the window advanced since `earlier`, or nil when the two positions count
+    /// rows in different numberings and so have no meaningful difference.
+    public func rowsAdvanced(since earlier: TerminalViewportPosition) -> Int? {
+        guard numbering == earlier.numbering else { return nil }
+        return absoluteTopRow - earlier.absoluteTopRow
+    }
+}
+
 /// Describes a cursor position together with VT last-column state.
 public struct TerminalCursor: Equatable, Sendable {
     /// Zero-based viewport row.

@@ -168,6 +168,37 @@ struct TerminalViewportTests {
         #expect(terminal.scrollProjection.topRow < 6)
     }
 
+    @Test("viewport positions measure scrolled rows only within one row numbering")
+    func viewportPositionRowsAdvancedWithinOneNumbering() throws {
+        // Intent: two viewport positions give a row delta only when both count rows in the
+        //   same numbering; a screen switch or a hard reset starts a new one.
+        // Why it exists: the primary and alternate screens number their rows differently,
+        //   so the absolute top row jumps by the whole primary history on a switch. The
+        //   delivery sampler read that jump as lines scrolled by one publish.
+        // Scenario: a shell with history opens a full-screen program and quits it, and later
+        //   the terminal is hard reset.
+        var terminal = try #require(Terminal(columns: 4, rows: 2))
+        let start = terminal.viewportPosition
+        terminal.feed(Array("a\r\nb\r\nc\r\nd".utf8))
+        let scrolled = terminal.viewportPosition
+        #expect(scrolled.rowsAdvanced(since: start) == 2)
+
+        terminal.feed(Array("\u{1B}[?1049h".utf8))
+        let alternate = terminal.viewportPosition
+        #expect(alternate.rowsAdvanced(since: scrolled) == nil)
+        terminal.feed(Array("x\r\ny\r\nz".utf8))
+        #expect(terminal.viewportPosition.rowsAdvanced(since: alternate) == 0)
+
+        terminal.feed(Array("\u{1B}[?1049l".utf8))
+        let primary = terminal.viewportPosition
+        #expect(primary.rowsAdvanced(since: terminal.viewportPosition) == 0)
+        #expect(primary.rowsAdvanced(since: alternate) == nil)
+        #expect(primary.rowsAdvanced(since: scrolled) == nil)
+
+        terminal.feed(Array("\u{1B}c".utf8))
+        #expect(terminal.viewportPosition.rowsAdvanced(since: primary) == nil)
+    }
+
     @Test("history wipe returns a displaced browsing viewport to live-bottom follow")
     func historyWipeRestoresBottomFollow() throws {
         // Intent: a history wipe that destroys the browse anchor resumes live-bottom follow.

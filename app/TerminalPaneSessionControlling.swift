@@ -40,7 +40,7 @@ protocol TerminalPaneSessionControlling: AnyObject {
     var renderTheme: RenderTheme { get }
     var currentPlan: RenderFramePlan? { get }
     var viewportState: TerminalPaneViewportState { get }
-    var absoluteViewportTopRow: Int { get }
+    var viewportPosition: TerminalViewportPosition { get }
     var hasSelection: Bool { get }
     var claimsMouseButtons: Bool { get }
     var fenceMetrics: TerminalPaneFenceMetrics { get }

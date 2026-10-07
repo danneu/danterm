@@ -1503,6 +1503,10 @@ public struct Terminal: Equatable, Sendable {
     private var productIdentity: TerminalProductIdentity?
     private var defaultColors: TerminalDefaultColors
     private var evictedRowCount = 0
+    /// Names the row numbering `absoluteViewportTopRow` counts in, for `viewportPosition`.
+    /// A screen switch and a hard reset each start a new one. Kept out of value equality like
+    /// every other observation counter: it describes the path, not the screen state.
+    private var viewportNumbering = ObservationGeneration()
     // The three content-derived inspection fields below are read together, per printed
     // character, by `invalidateInspection`, whose guard rejects whenever all three are nil.
     // Each observer keeps `hasContentInspectionState` exact so that guard is one Bool load
@@ -3259,6 +3263,15 @@ public struct Terminal: Equatable, Sendable {
     /// as a plain delta. A hard reset restarts it, like the eviction counter it builds on.
     public var absoluteViewportTopRow: Int {
         evictedRowCount + scrollProjection.topRow
+    }
+
+    /// `absoluteViewportTopRow` together with the numbering it counts in, so a consumer that
+    /// diffs two samples cannot read a screen switch or a hard reset as scrolled lines.
+    public var viewportPosition: TerminalViewportPosition {
+        TerminalViewportPosition(
+            numbering: viewportNumbering.value,
+            absoluteTopRow: absoluteViewportTopRow
+        )
     }
 
     /// Moves the local window by signed visual rows; positive values move toward live output.
@@ -7831,6 +7844,7 @@ public struct Terminal: Equatable, Sendable {
 
     /// Symmetrically exchanges the live and inactive screen while carrying the live cursor.
     private mutating func swapActiveScreen() {
+        viewportNumbering.value &+= 1
         let carriedCursor = screen.cursor
         var ownership = ScreenOwnership.primaryLive(alternate: nil)
         swap(&ownership, &screenOwnership)
@@ -8069,6 +8083,7 @@ public struct Terminal: Equatable, Sendable {
         recordFullDamage()
         clearInspection()
         evictedRowCount = 0
+        viewportNumbering.value &+= 1
         resetTerminalControlState()
         resetHardScreenControlState()
         selectPrimaryScreen()

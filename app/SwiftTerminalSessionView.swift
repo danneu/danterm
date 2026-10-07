@@ -1915,7 +1915,7 @@ final class SwiftTerminalSessionView: NSView, @MainActor NSTextInputClient, NSMe
         #endif
         frameRateSampler?.recordPublish(deliveryCount: controller.fenceMetrics.delivery.count)
         deliveryShapeSampler?.recordPublish(
-            absoluteViewportTopRow: controller.absoluteViewportTopRow,
+            viewportPosition: controller.viewportPosition,
             isFullDamage: frame.damage.isFull,
             damagedRowCount: frame.damage.damagedRowCount,
             deliveryCount: controller.fenceMetrics.delivery.count,

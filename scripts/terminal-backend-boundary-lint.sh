@@ -19,9 +19,11 @@ lint_resolve_targets "terminal-backend-boundary-lint" '*.swift' "$TARGET"
 # Files permitted to import the engine: the backend adapter, its view, the two
 # seams that view names its engine collaborators through, the theme bridge that
 # translates DanTerm colors into engine colors, the link converter that asks the
-# engine's activation gate before building a URL, and the benchmark harness that
-# drives the engine directly on purpose.
-ADAPTER_ALLOWLIST='SwiftTerminalSessionView.swift|TerminalPaneSessionControlling.swift|TerminalPanePresentationSurface.swift|SwiftTerminalBackend.swift|ThemeRenderBridge.swift|TerminalLinkURL.swift|TerminalBenchmark.swift'
+# engine's activation gate before building a URL, the delivery-shape sampler that
+# diffs the engine's viewport position per publish (the position's own rule decides
+# which two samples have a delta), and the benchmark harness that drives the engine
+# directly on purpose.
+ADAPTER_ALLOWLIST='SwiftTerminalSessionView.swift|TerminalPaneSessionControlling.swift|TerminalPanePresentationSurface.swift|SwiftTerminalBackend.swift|ThemeRenderBridge.swift|TerminalLinkURL.swift|TerminalDeliveryShapeSampler.swift|TerminalBenchmark.swift'
 ENGINE_MODULES='PaneProcessLifecycle|TerminalCore|TerminalCoreRecording|TerminalPTYHost|TerminalPaneSession|TerminalRenderPlanning|TerminalRenderExecution'
 
 failed=0
