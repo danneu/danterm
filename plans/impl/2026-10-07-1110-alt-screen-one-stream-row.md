@@ -173,7 +173,7 @@ primary history is not in the stream.
 
 - [x] FU1. Reset the delivery sampler's top-row baseline on a screen switch
   so entering or leaving the alt screen does not count lines (OOS3).
-- [ ] FU2. Amend docs/design/2026-08-06-swift-terminal-engine.md (E1/E3 or a new G-row) to
+- [x] FU2. Amend docs/design/2026-08-06-swift-terminal-engine.md (E1/E3 or a new G-row) to
   state that on the alternate screen, selection, word/line lookup, links and Select All
   address the alternate grid alone, while full-history inspection keeps primary history
   before it. Cite this plan. Guards against someone "fixing" selectAll to match
@@ -190,3 +190,4 @@ primary history is not in the stream.
 
 - [x] C1. fix(terminal): keep primary history out of the alternate screen's active stream
 - [x] C2. fix(terminal): reset the delivery sampler's top-row baseline on a screen switch (FU1, OOS3)
+- [x] C3. docs(terminal): record that alternate-screen selection addresses the alternate grid alone (FU2)
