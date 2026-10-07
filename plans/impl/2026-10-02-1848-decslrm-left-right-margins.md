@@ -238,8 +238,9 @@ replanning, which is less than what nvim's full repaint costs today.
 - [x] 2. refactor(terminal): replace the row-only scroll region with a full-width scrolling rectangle
 - [x] 3. feat(terminal): left/right margins (DECLRMM mode 69, DECSLRM) with reports, row damage, and state sync
 - [x] 4. fix(terminal): state sync latches a saved pending wrap under the margins it was saved with
-- [ ] 5. fix(terminal): a narrow scroll that reaches the last column keeps the moved cell on a wide-wrapped row
-- [ ] 6. perf(terminal): run the deferred PO8 benchmark for entries 2-5 against e381391b and record the verdicts. Measure 8a538a4a, 93894c07, and the final HEAD, each against e381391b.
+- [x] 5. fix(terminal): a narrow scroll that reaches the last column keeps the moved cell on a wide-wrapped row
+- [ ] 6. fix(terminal): an inactive screen never holds a pending wrap, so state sync cannot trip its precondition
+- [ ] 7. perf(terminal): run the deferred PO8 benchmark for entries 2-6 against e381391b and record the verdicts. Measure 8a538a4a, 93894c07, and the final HEAD after entry 6, each against e381391b.
 
 ## Implementation notes
 
@@ -295,6 +296,11 @@ replanning, which is less than what nvim's full repaint costs today.
   margins and resets them with mode 69, which moves nothing. Only a
   full-width rectangle can need this, because narrowing the margins homes
   the cursor.
+- Commit 5: a rectangle move that reaches the screen's last column is that
+  cell's last writer. A moved cell sets the row's margin provenance to
+  `.content`, as a print does, and a vacated blank sets `.erase`, as EL does.
+  So a wide-wrap row no longer re-derives a moved cell as a spacer, and a row
+  whose last cell the move blanked no longer joins the next row in history.
 
 ### Review findings
 
@@ -329,6 +335,26 @@ A review of commit 93894c07 found two major bugs. Entries 4 and 5 fix them.
     set each destination row's provenance to `.content` (vacated rows to
     `.erase`), or drop the row's wide-wrap claim. PO3 lacks this case; add
     it.
+- **Entry 6 (crash, a regression from commit 4).** The precondition in
+  `TerminalStateSynchronizationEncoder.swift#appendLivePendingWrap` fails
+  for the primary screen while the alternate screen is live. The encoder
+  replays the primary screen's control state even then. "Narrowing the
+  margins homes the cursor" holds only for the live screen:
+  `Terminal.swift#swapActiveScreen` clears `isPendingWrap` on the screen
+  coming in, but the screen going out keeps it. Every pane encodes its state
+  on reconnect, so this kills the app.
+  - Probe, 8x3: `CSI ?69h`, `CSI 1;5 s`, `abcde` (pending wrap at column 4),
+    `CSI ?47h` (`CSI ?1049h` too), `CSI 1;3 s`, then encode the state.
+  - Fix, correct by construction: `swapActiveScreen` also clears
+    `isPendingWrap` on the screen going out. The swap back already clears
+    it on the incoming screen, so no visible behavior changes, and the
+    precondition becomes a true invariant. Rejected: skipping the replay for
+    an inactive screen in the encoder, because it leaves dead state for the
+    next reader to trip on.
+  - Tests: the probe as a regression test for both 47 and 1049. Extend the
+    `SynchronizationRandom` fuzz test in `TerminalStateSynchronizationTests`
+    with alternate-screen switches combined with DECSLRM, since it missed
+    this case.
 
 ## Follow Up
 

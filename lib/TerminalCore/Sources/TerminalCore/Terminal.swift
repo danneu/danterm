@@ -9878,7 +9878,14 @@ public struct Terminal: Equatable, Sendable {
             cutWidePairs(straddling: columns, in: row, replacementStyleId: styleId)
         }
         let blank = GridCell(styleId: styleId)
+        // A move that reaches the last column is that cell's last writer: a moved cell counts
+        // as a print there and a blank as an erase (`GridRow.marginProvenance`). Keeping the
+        // old provenance would let a wide-wrap row re-derive the moved cell as a spacer.
+        let writesMargin = columns.upperBound == columnCount
         Self.moveInPlace(range, by: delta, amount: amount) { destination, source in
+            if writesMargin {
+                screen.rows[destination].marginProvenance = source == nil ? .erase : .content
+            }
             if let source {
                 let sourceRow = screen.rows[source]
                 for column in columns {

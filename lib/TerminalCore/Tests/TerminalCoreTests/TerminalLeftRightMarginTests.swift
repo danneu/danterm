@@ -371,6 +371,37 @@ struct TerminalLeftRightMarginTests {
         expectValidGrid(terminal)
     }
 
+    @Test("a narrow scroll that writes the last column shows the moved cell on a wide-wrapped row")
+    func narrowScrollIntoTheLastColumnOfAWideWrappedRow() throws {
+        // Intent: pin plan/2026-10-02-1848/I5 when a rectangle move reaches the screen's last
+        //   column of a row that wrapped on a wide glyph.
+        // Why it exists: such a row re-derived its last cell as a spacer for the wide head on
+        //   the next row, so the cell the move put there vanished.
+        // Scenario: probe C from the review of commit 93894c07.
+        var terminal = try #require(Terminal(columns: 6, rows: 3))
+        terminal.feed(Array("abcde\u{754C}XYZW".utf8))
+        terminal.feed(Array("\u{1B}[?69h\u{1B}[3;6s\u{1B}[1;2r\u{1B}[1;3H\u{1B}[M".utf8))
+        #expect(terminal.screenText.split(separator: "\n").first == "abXYZW")
+        #expect(terminal.fullHistoryText == "abXYZW\u{754C}")
+        expectValidGrid(terminal)
+    }
+
+    @Test("a narrow scroll that blanks the last column withdraws the row's wrap evidence")
+    func narrowScrollBlanksTheLastColumn() throws {
+        // Intent: a rectangle move that leaves a blank in the screen's last column counts as an
+        //   erase there, as EL does, so the row's kept wrap mark no longer joins it to the next.
+        // Why it exists: the move is the last writer of that cell, and only a print to it
+        //   witnesses a wrap (`Terminal.swift#GridRow.marginProvenance`).
+        // Scenario: a soft-wrapped line scrolls down inside a rectangle that ends at the
+        //   screen edge, leaving its first row's right half blank.
+        var terminal = try #require(Terminal(columns: 6, rows: 3))
+        terminal.feed(Array("abcdefgh".utf8))
+        terminal.feed(Array("\u{1B}[?69h\u{1B}[3;6s\u{1B}[1;2r\u{1B}[T".utf8))
+        #expect(terminal.screenText == "ab    \nghcdef\n      ")
+        #expect(terminal.geometry.rows[0].isSoftWrapped)
+        #expect(terminal.fullHistoryText == "ab\nghcdef")
+    }
+
     @Test("ICH and DCH keep clusters and blank both halves of a pair cut at the right margin")
     func characterEditCellContent() throws {
         let row = "\u{1B}[1;1Hae\u{301}b\u{754C}c"
