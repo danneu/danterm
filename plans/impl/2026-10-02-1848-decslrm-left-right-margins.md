@@ -237,7 +237,9 @@ replanning, which is less than what nvim's full repaint costs today.
 - [x] 1. fix(terminal): IL/DL move the cursor to column 1 and ICH/DCH ignore the scroll region's rows, as in xterm
 - [x] 2. refactor(terminal): replace the row-only scroll region with a full-width scrolling rectangle
 - [x] 3. feat(terminal): left/right margins (DECLRMM mode 69, DECSLRM) with reports, row damage, and state sync
-- [ ] 4. perf(terminal): run the deferred PO8 benchmark for entries 2 and 3 against e381391b and record the verdicts
+- [x] 4. fix(terminal): state sync latches a saved pending wrap under the margins it was saved with
+- [ ] 5. fix(terminal): a narrow scroll that reaches the last column keeps the moved cell on a wide-wrapped row
+- [ ] 6. perf(terminal): run the deferred PO8 benchmark for entries 2-5 against e381391b and record the verdicts. Measure 8a538a4a, 93894c07, and the final HEAD, each against e381391b.
 
 ## Implementation notes
 
@@ -278,6 +280,55 @@ replanning, which is less than what nvim's full repaint costs today.
 - Commit 3: the libvterm and wezterm margin cases are ported as Swift tests in
   `TerminalLeftRightMarginTests`, checked against a cell model on libvterm's
   80x25 screen, not as JSON fixtures. The manifest marks them `adapted`.
+- Commit 4: the encoder replays each saved slot under a rectangle of its own,
+  before it sets the source's margins. The rectangle starts at the top-left
+  corner, so DECOM addressing is absolute and clamps nothing, and it ends at
+  the slot's column when the slot holds a pending wrap. This replaces the
+  commit 3 rule (replay a slot outside the margins before them, one inside
+  after). The same structure fixed a finding the review listed as out of
+  scope: a retained alternate screen's saved cursor under DECOM with a top
+  margin came back one row too high, because the encoder addressed it
+  relative to the source's top margin before the replica had one.
+- Commit 4: the live cursor had the same bug. Resetting mode 69 keeps a
+  pending wrap latched at the old right margin, and the replica could not
+  latch it under full width. The encoder now latches it under its own
+  margins and resets them with mode 69, which moves nothing. Only a
+  full-width rectangle can need this, because narrowing the margins homes
+  the cursor.
+
+### Review findings
+
+A review of commit 93894c07 found two major bugs. Entries 4 and 5 fix them.
+
+- **Entry 4 (breaks I10).** State sync replays a saved pending wrap under
+  the wrong margins. The replica can latch a saved pending wrap only by
+  printing at the right margin that was in force when the cursor was saved.
+  The encoder replays it under whatever margins the replica holds at that
+  moment. This hits the primary screen's saved cursor and the retained
+  alternate screen's saved cursor; both go through the encoder's pending-wrap
+  replay. xterm restores the wrap flag from the saved slot
+  (`references/xterm/cursor.c#CursorRestoreFlags`).
+  - Probe E (primary screen), 8x3: `CSI ?69h`, `CSI 1;5 s`, `CSI 1;5 H`,
+    `x`, `ESC 7`, `CSI ?69l`, `CSI 3;1 H`, then sync, then feed `ESC 8 Q` to
+    both. Source: cursor (0,5), row `"    Q   "`. Replica: cursor (0,6),
+    row `"    xQ  "`.
+  - Probe A (retained alternate screen), 8x3: `CSI ?47h`, `CSI ?69h`,
+    `CSI 3;6 s`, `CSI 1;3 H`, `abcd`, `ESC 7`, `CSI ?47l`, then sync, then
+    feed `CSI ?47h`, `ESC 8`, `X` to both. Source: X wraps to (1,2).
+    Replica: `"  abcdX "`, cursor (0,7).
+- **Entry 5 (breaks I5).** A narrow scroll that reaches the last column
+  hides the moved cell on a wide-wrapped row. `Terminal.swift`
+  `moveAndFillColumnStrip` keeps each row's `marginProvenance`. A
+  `.wideWrap` row re-derives its last cell as a spacer from the next row
+  (`DisplayRowProjector.swift#derivesOwnSpacer`), so the moved cell
+  vanishes.
+  - Probe C, 6x3: `abcde界XYZW`, `CSI ?69h`, `CSI 3;6 s`, `CSI 1;2 r`,
+    `CSI 1;3 H`, `CSI M`. screenText row 0 is `"abXYZ "`; it should be
+    `"abXYZW"`. fullHistoryText is `"abXYZ界"`.
+  - Suggested fix: when the moved columns reach the screen's last column,
+    set each destination row's provenance to `.content` (vacated rows to
+    `.erase`), or drop the row's wide-wrap claim. PO3 lacks this case; add
+    it.
 
 ## Follow Up
 
@@ -288,3 +339,14 @@ replanning, which is less than what nvim's full repaint costs today.
 - [ ] FU2. CBT under DECOM does not stop at the left margin. xterm clamps it
   there (`references/xterm/tabs.c#TabToPrevStop`). The plan's origin-mode list
   does not name CBT, so entry 3 left it alone.
+- [ ] FU3. Wrap mark from a column short of the screen edge (I6).
+  `Terminal.swift` `softWrap` marks the row whenever the rectangle is full
+  width at wrap time, but a pending wrap latched at a narrower right margin
+  survives `CSI ?69l`. Probe, 8x3: `CSI ?69h`, `CSI 1;4 s`, `abcd`,
+  `CSI ?69l`, `X` → fullHistoryText `"abcd    X"`. Fix: mark only when
+  cursor.column == columnCount - 1.
+- [ ] FU4. DECRC under DECOM clamps to the left margin. xterm's
+  `references/xterm/cursor.c#CursorSet` clamps the column to 0. Example:
+  `ESC 7` at column 0 with DECOM set, then `CSI ?69h`, `CSI 3;6 s`, `ESC 8`:
+  xterm restores column 0, DanTerm column 2. The row clamp has the same
+  divergence, and it predates this work.

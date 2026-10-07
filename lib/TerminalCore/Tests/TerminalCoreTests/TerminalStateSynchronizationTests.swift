@@ -410,6 +410,93 @@ struct TerminalStateSynchronizationTests {
         expectObservableState(replica, equals: source, phase: "restored outside the margins")
     }
 
+    @Test("a saved pending wrap replays under the margins it was saved with")
+    func savedPendingWrapReplaysUnderItsOwnMargins() throws {
+        // Intent: pin plan/2026-10-02-1848/I10 for a saved slot whose pending wrap was latched
+        //   at a right margin that is no longer in force.
+        // Why it exists: the replica latches a pending wrap only by printing at a right
+        //   margin. Latching it under the margins the replica holds at replay time printed the
+        //   cell one column too far right and saved a cursor past it.
+        // Scenario: probe E from the review of commit 93894c07. The slot saves a pending wrap
+        //   at column 5 under margins 1-5, mode 69 is reset, and a restore then prints.
+        var source = try #require(Terminal(columns: 8, rows: 3))
+        source.feed(Array("\u{1B}[?69h\u{1B}[1;5s\u{1B}[1;5Hx\u{1B}7\u{1B}[?69l\u{1B}[3;1H".utf8))
+        var replica = try replicate(source)
+        expectSameMarginState(replica, source)
+
+        let restore = Array("\u{1B}8Q".utf8)
+        source.feed(restore)
+        replica.feed(restore)
+        #expect(source.geometry.cursor == TerminalCursor(row: 0, column: 5, isPendingWrap: false))
+        expectObservableState(replica, equals: source, phase: "restored saved pending wrap")
+
+        // The slot still holds the pending wrap, so a restore under the original margins
+        // latches it again in both terminals.
+        let reenter = Array("\u{1B}[?69h\u{1B}[1;5s\u{1B}8Z".utf8)
+        source.feed(reenter)
+        replica.feed(reenter)
+        expectObservableState(replica, equals: source, phase: "restored under the original margins")
+    }
+
+    @Test("a retained alternate screen's saved pending wrap replays under its own margins")
+    func retainedAlternateSavedPendingWrapReplaysUnderItsOwnMargins() throws {
+        // Intent: the retained alternate screen's saved slot round-trips a pending wrap latched
+        //   at a right margin narrower than the screen (plan/2026-10-02-1848/I10).
+        // Why it exists: the retained screen's slot was replayed under full-width margins, so
+        //   its latching print landed short of any margin and no pending wrap was saved.
+        // Scenario: probe A from the review of commit 93894c07.
+        var source = try #require(Terminal(columns: 8, rows: 3))
+        source.feed(Array("\u{1B}[?47h\u{1B}[?69h\u{1B}[3;6s\u{1B}[1;3Habcd\u{1B}7\u{1B}[?47l".utf8))
+        var replica = try replicate(source)
+        expectSameMarginState(replica, source)
+
+        let reenter = Array("\u{1B}[?47h\u{1B}8X".utf8)
+        source.feed(reenter)
+        replica.feed(reenter)
+        #expect(source.geometry.cursor == TerminalCursor(row: 1, column: 3, isPendingWrap: false))
+        expectObservableState(replica, equals: source, phase: "retained saved pending wrap")
+    }
+
+    @Test("a retained alternate screen's saved cursor under DECOM keeps its row")
+    func retainedAlternateSavedOriginCursorKeepsItsRow() throws {
+        // Intent: a retained saved slot saved under DECOM with a top margin comes back on the
+        //   same row (plan/2026-10-02-1848/I10).
+        // Why it exists: the slot was addressed relative to the source's top margin while the
+        //   replica held none yet, so it landed one row too high.
+        // Scenario: the out-of-scope probe from the review of commit 93894c07.
+        var source = try #require(Terminal(columns: 8, rows: 4))
+        source.feed(Array(
+            "\u{1B}[?47h\u{1B}[2;4r\u{1B}[?6h\u{1B}[2;2H\u{1B}7\u{1B}[?6l\u{1B}[?47l".utf8
+        ))
+        var replica = try replicate(source)
+
+        let reenter = Array("\u{1B}[?47h\u{1B}8X".utf8)
+        source.feed(reenter)
+        replica.feed(reenter)
+        #expect(source.geometry.cursor?.row == 2)
+        expectObservableState(replica, equals: source, phase: "retained saved origin cursor")
+    }
+
+    @Test("a live pending wrap latched at a margin since reset replays")
+    func livePendingWrapFromResetMarginsReplays() throws {
+        // Intent: the live cursor's pending wrap round-trips when it was latched at a right
+        //   margin that mode 69's reset has since removed (plan/2026-10-02-1848/I10).
+        // Why it exists: resetting mode 69 keeps the cursor and its pending wrap, but the
+        //   replica could latch it only under the full-width margins it then held.
+        // Scenario: a program prints to a right margin at column 4 and resets mode 69 just
+        //   before the pane reconnects.
+        var source = try #require(Terminal(columns: 8, rows: 3))
+        source.feed(Array("\u{1B}[?69h\u{1B}[1;4sabcd\u{1B}[?69l".utf8))
+        #expect(source.geometry.cursor == TerminalCursor(row: 0, column: 3, isPendingWrap: true))
+        var replica = try replicate(source)
+        expectObservableState(replica, equals: source, phase: "live pending wrap")
+        expectSameMarginState(replica, source)
+
+        source.feed(Array("X".utf8))
+        replica.feed(Array("X".utf8))
+        expectObservableState(replica, equals: source, phase: "print after live pending wrap")
+    }
+
     @Test("state bytes preserve pending autowrap")
     func reconstructsPendingAutowrap() throws {
         // Intent: retain the cursor boundary after printing exactly through the right margin.

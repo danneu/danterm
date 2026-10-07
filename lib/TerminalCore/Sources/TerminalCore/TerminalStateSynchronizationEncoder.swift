@@ -253,6 +253,10 @@ struct TerminalStateSynchronizationEncoder {
             writer.append("\u{1B}H")
         }
 
+        // The saved slot goes first, under its own margins. The source's margins take effect
+        // only after it, and after the grid paint, so no painted row wrapped at them.
+        appendSavedCursor(targetScreen.control.savedCursor, in: targetScreen, to: &writer)
+
         if scrollingRectangle.rows != 0..<rowCount {
             writer.append(
                 "\u{1B}[" + TerminalSettingReport.setTopAndBottomMargins(scrollingRectangle.rows)
@@ -260,26 +264,7 @@ struct TerminalStateSynchronizationEncoder {
         } else {
             writer.append("\u{1B}[r")
         }
-
-        // The left/right margins take effect only now, after the grid paint, so no painted row
-        // wrapped at them. A saved cursor outside them was saved before they narrowed: it is
-        // replayed first, while the replica still spans the full width, so neither DECOM
-        // addressing nor the margins can clamp it. One inside them is replayed after, so a
-        // pending wrap at the right margin latches where it did in the source.
-        let savedCursor = targetScreen.control.savedCursor
-        let savedCursorIsInsideMargins = scrollingRectangle.columns.contains(savedCursor.position.column)
-        if savedCursorIsInsideMargins == false {
-            appendSavedCursor(savedCursor, in: targetScreen, columnOrigin: 0, to: &writer)
-        }
         appendLeftRightMargins(to: &writer)
-        if savedCursorIsInsideMargins {
-            appendSavedCursor(
-                savedCursor,
-                in: targetScreen,
-                columnOrigin: savedCursor.isOriginMode ? scrollingRectangle.columns.lowerBound : 0,
-                to: &writer
-            )
-        }
         appendModes(includeReplyEmittingModes: includeReplyEmittingModes, to: &writer)
         appendKittyKeyboardStack(for: targetScreen, to: &writer)
         writer.append(styleSequence(currentStyle))
@@ -292,13 +277,7 @@ struct TerminalStateSynchronizationEncoder {
             columnOrigin: liveColumnOrigin
         ))
         if targetScreen.isPendingWrap {
-            appendPendingWrap(
-                at: targetScreen.cursor,
-                in: targetScreen,
-                originMode: modes.isOriginMode,
-                columnOrigin: liveColumnOrigin,
-                to: &writer
-            )
+            appendLivePendingWrap(in: targetScreen, columnOrigin: liveColumnOrigin, to: &writer)
             writer.append(styleSequence(currentStyle))
             writer.append(hyperlinkSequence(hyperlinkPen.flatMap { hyperlinkTargets[$0] }))
         }
@@ -321,13 +300,14 @@ struct TerminalStateSynchronizationEncoder {
         writer.append(decPrivateModeSequence(.legacyAlternateScreen, enabled: true))
         // Capture screen-owned state before painting. Replaying a pending saved cursor or prompt
         // state can mutate its current row; the projected row pass then restores every row once.
-        appendSavedCursor(retained.control.savedCursor, in: retained, columnOrigin: 0, to: &writer)
+        appendSavedCursor(retained.control.savedCursor, in: retained, to: &writer)
         appendKittyKeyboardStack(for: retained, to: &writer)
         appendSemanticState(retained, to: &writer)
         writer.append(ansiModeSequence(.insert, enabled: false))
         writer.append(decPrivateModeSequence(.origin, enabled: false))
         writer.append(decPrivateModeSequence(.autoWrap, enabled: true))
         writer.append("\u{1B}[r")
+        writer.append(decPrivateModeSequence(.leftRightMargins, enabled: false))
         writer.append("\u{1B}[H")
         writer.appendRows(synchronizationRows(for: retained.rows), encoder: self)
         writer.append(decPrivateModeSequence(.legacyAlternateScreen, enabled: false))
@@ -347,14 +327,24 @@ struct TerminalStateSynchronizationEncoder {
         )
     }
 
-    /// Replays one DECSC slot. `columnOrigin` is the left margin the replica holds while the
-    /// slot's DECOM addressing runs, which the caller knows from where it placed this replay.
+    /// Replays one DECSC slot under a rectangle of its own, and leaves that rectangle in force.
+    ///
+    /// The slot holds an absolute position and a pending-wrap flag, and neither depends on the
+    /// margins in force now: the source may have changed them since the save. So the replay
+    /// anchors the rectangle at the top-left corner, where DECOM addressing is absolute and
+    /// clamps nothing, and ends it at the slot's column when the slot holds a pending wrap,
+    /// which is the only margin a print can latch it at. The caller sets the source's
+    /// margins afterwards.
     private func appendSavedCursor(
         _ saved: Terminal.SavedCursorState,
         in targetScreen: Terminal.ScreenState,
-        columnOrigin: Int,
         to writer: inout StateSynchronizationWriter
     ) {
+        writer.append("\u{1B}[r")
+        appendLatchingMargins(
+            rightColumn: saved.isPendingWrap ? saved.position.column : columnCount - 1,
+            to: &writer
+        )
         writer.append(decPrivateModeSequence(.origin, enabled: saved.isOriginMode))
         writer.append(decPrivateModeSequence(.cursorVisible, enabled: saved.isCursorVisible))
         writer.append(cursorStyleSequence(
@@ -365,15 +355,14 @@ struct TerminalStateSynchronizationEncoder {
         writer.append(cursorPosition(
             row: saved.position.row,
             column: saved.position.column,
-            originMode: saved.isOriginMode,
-            columnOrigin: columnOrigin
+            originMode: false
         ))
         if saved.isPendingWrap {
             appendPendingWrap(
                 at: saved.position,
                 in: targetScreen,
-                originMode: saved.isOriginMode,
-                columnOrigin: columnOrigin,
+                originMode: false,
+                columnOrigin: 0,
                 to: &writer
             )
             writer.append(styleSequence(saved.style))
@@ -400,6 +389,63 @@ struct TerminalStateSynchronizationEncoder {
                 projected: projected[index].materialized(to: columnCount),
                 source: rows[index]
             )
+        }
+    }
+
+    /// Sets left/right margins from the first column to `rightColumn`, so a print there latches
+    /// a pending wrap. The last column needs no margins: mode 69 reset spans the full width.
+    private func appendLatchingMargins(
+        rightColumn: Int,
+        to writer: inout StateSynchronizationWriter
+    ) {
+        guard rightColumn < columnCount - 1 else {
+            writer.append(decPrivateModeSequence(.leftRightMargins, enabled: false))
+            return
+        }
+        writer.append(decPrivateModeSequence(.leftRightMargins, enabled: true))
+        writer.append("\u{1B}[" + TerminalSettingReport.setLeftAndRightMargins(0..<(rightColumn + 1)))
+    }
+
+    /// Latches the live cursor's pending wrap, which the source's margins may no longer explain.
+    ///
+    /// Resetting mode 69 keeps the cursor and its pending wrap, so a pending wrap latched at a
+    /// right margin can outlive that margin. The replica then latches it under margins of its
+    /// own and resets them with mode 69, which moves nothing. That reset is open only to a
+    /// full-width rectangle, and only a full-width rectangle needs it: narrowing the margins
+    /// homes the cursor, so any pending wrap under narrow margins was latched under them.
+    private func appendLivePendingWrap(
+        in targetScreen: Terminal.ScreenState,
+        columnOrigin: Int,
+        to writer: inout StateSynchronizationWriter
+    ) {
+        let column = targetScreen.cursor.column
+        let latchesUnderSourceMargins = column
+            == scrollingRectangle.printRightEdge(from: column, columnCount: columnCount) - 1
+        guard latchesUnderSourceMargins == false else {
+            appendPendingWrap(
+                at: targetScreen.cursor,
+                in: targetScreen,
+                originMode: modes.isOriginMode,
+                columnOrigin: columnOrigin,
+                to: &writer
+            )
+            return
+        }
+        precondition(
+            scrollingRectangle.isFullWidth(columnCount: columnCount),
+            "a pending wrap under narrowed margins must have latched at them"
+        )
+        appendLatchingMargins(rightColumn: column, to: &writer)
+        appendPendingWrap(
+            at: targetScreen.cursor,
+            in: targetScreen,
+            originMode: modes.isOriginMode,
+            columnOrigin: 0,
+            to: &writer
+        )
+        writer.append(decPrivateModeSequence(.leftRightMargins, enabled: false))
+        if modes.isLeftRightMarginMode {
+            writer.append(decPrivateModeSequence(.leftRightMargins, enabled: true))
         }
     }
 
