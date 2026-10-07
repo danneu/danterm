@@ -783,6 +783,46 @@ struct TerminalStateSynchronizationTests {
         expectObservableState(replica, equals: source, phase: "printed with the pen")
     }
 
+    @Test("a primary height shrink that pushes a cursor's row into history clears its pending wrap", arguments: [
+        ("\u{1B}[3;1Hghijk\u{1B}[5;1Hx\u{1B}[1;1Habcdef", ""),
+        ("abcdef\u{1B}7\u{1B}[5;1Hx", "\u{1B}8"),
+    ])
+    func primaryShrinkThatPushesTheCursorRowIntoHistoryClearsItsPendingWrap(
+        input: String,
+        restore: String
+    ) throws {
+        // Intent: a pending wrap stays on the row it was latched on. A content row below the
+        //   cursor stops the blank-row trim, so the shrink pushes the cursor's own row into
+        //   history and parks the cursor or saved slot on row 0, under another row's cell.
+        // Why it exists: the wrap survived there, so the next print wrapped from a cell that
+        //   never reached the margin (plan/2026-10-02-1848, entry 13).
+        var source = try #require(Terminal(columns: 6, rows: 5))
+        source.feed(Array(input.utf8))
+        source.resize(columns: 6, rows: 3)
+        var replica = try replicate(source)
+        expectObservableState(replica, equals: source, phase: "synchronized")
+
+        let print = Array("\(restore)X".utf8)
+        source.feed(print)
+        replica.feed(print)
+        #expect(source.geometry.cursor == TerminalCursor(row: 0, column: 5, isPendingWrap: true))
+        expectObservableState(replica, equals: source, phase: "printed")
+    }
+
+    @Test("a primary pending wrap on a row a height shrink pushes into history can be synchronized")
+    func primaryShrinkPendingWrapSynchronizes() async {
+        // Intent: state sync encodes the live cursor after a shrink parked it on another row.
+        // Why it exists: the wrap stayed over the wide character the new row 0 ends in, so
+        //   the encoder's live-cursor precondition failed and every reconnect crashed the app.
+        // Scenario: the entry 13 probe from the review of 04de7cc6 (plan/2026-10-02-1848).
+        await #expect(processExitsWith: .success) {
+            guard var source = Terminal(columns: 6, rows: 5) else { return }
+            source.feed(Array("\u{1B}[3;1Habcdeあ\u{1B}[5;1Hx\u{1B}[1;1Habcdef".utf8))
+            source.resize(columns: 6, rows: 3)
+            _ = source.stateSynchronization
+        }
+    }
+
     @Test("a live alternate screen with a pending wrap on a row a resize drops can be synchronized")
     func resizedAlternatePendingWrapSynchronizes() async {
         // Intent: state sync encodes the live cursor after a row shrink clamped it upward.

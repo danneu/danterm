@@ -6075,7 +6075,15 @@ public struct Terminal: Equatable, Sendable {
                 screen.rows.removeFirst(displacedCount)
                 // The saved slot is a passenger: it takes the displacement the live cursor takes,
                 // and the same off-screen policy (row 0, column kept) when its row left the
-                // active area, so DECRC still lands on the text DECSC saved.
+                // active area, so DECRC still lands on the text DECSC saved. A position that
+                // follows its row keeps its pending wrap; one parked on row 0 because its row
+                // left drops it, since the cell it wrapped after went with that row.
+                if screen.cursor.row < displacedCount {
+                    screen.isPendingWrap = false
+                }
+                if screen.control.savedCursor.position.row < displacedCount {
+                    screen.control.savedCursor.isPendingWrap = false
+                }
                 func displaced(_ row: Int) -> Int {
                     row < displacedCount ? 0 : row - displacedCount
                 }

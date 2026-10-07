@@ -222,8 +222,10 @@ struct TerminalResizeTests {
         #expect(blankHistory.scrollbackRow(at: 1)?.isSoftWrapped == false)
     }
 
-    @Test("height shrink clamps a displaced cursor without losing its column or wrap")
+    @Test("height shrink clamps a displaced cursor to its column and drops a wrap its row took away")
     func heightShrinkClampsDisplacedCursor() throws {
+        // The wrap was latched after "Z", which left with row 0; on "ijkl" it would wrap from
+        // a cell that never reached the margin (plan/2026-10-02-1848, entry 13).
         var terminal = try #require(Terminal(columns: 4, rows: 3))
         terminal.feed(Array("abcd\r\nefgh\r\nijkl".utf8))
         terminal.moveCursor(row: 0, column: 3)
@@ -232,7 +234,7 @@ struct TerminalResizeTests {
 
         terminal.resize(columns: 4, rows: 1)
 
-        #expect(terminal.geometry.cursor == TerminalCursor(row: 0, column: 3, isPendingWrap: true))
+        #expect(terminal.geometry.cursor == TerminalCursor(row: 0, column: 3, isPendingWrap: false))
         #expect(terminal.scrollbackRowCount == 2)
     }
 

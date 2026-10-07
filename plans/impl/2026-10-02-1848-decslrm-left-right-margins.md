@@ -246,7 +246,7 @@ replanning, which is less than what nvim's full repaint costs today.
 - [x] 10. fix(terminal): DECRC under origin mode no longer clamps to the top and left margins, as in xterm
 - [x] 11. fix(terminal): a resize that moves the cursor to another row clears its pending wrap
 - [x] 12. fix(terminal): state sync sends every hyperlink change through the writer, so the pen cannot leak into the alternate paint
-- [ ] 13. fix(terminal): a primary height shrink that pushes the cursor's row into scrollback clears its pending wrap
+- [x] 13. fix(terminal): a primary height shrink that pushes the cursor's row into scrollback clears its pending wrap
 - [ ] 14. fix(terminal): the pending wrap belongs to the terminal and survives a screen switch, as in xterm
 - [ ] 15. fix(terminal): narrowing the primary below the cursor's column keeps state sync's soft-wrap invariant
 - [ ] 16. perf(terminal): run the deferred PO8 benchmark for entries 2-11 against e381391b and record the verdicts. Measure 8a538a4a, 93894c07, and the final HEAD after entry 11, each against e381391b.
@@ -380,6 +380,17 @@ replanning, which is less than what nvim's full repaint costs today.
   terminal, as in xterm. That out-of-scope finding became entry 14 (first
   added as 13). A review of 04de7cc6 then added entries 13 and 15. The
   benchmark is now entry 16. It still measures the HEAD after entry 11.
+- Commit 13: the review's preferred fix, handing the clamp the row from
+  before `resizePrimaryScreen`, would be wrong. `resizeHeight` moves the
+  cursor's row index for valid reasons: displacement moves it up with its
+  row, and a pull from history moves it down. A pre-resize row compare
+  would drop wraps whose cell is still under them. The only move off the
+  content row is the off-screen branch of `displaced(_:)`. So the fix uses
+  the review's alternative: `resizeHeight` clears the wrap of the live
+  cursor and of the saved slot whose row leaves for history. Entry 14 only
+  renames the live flag there. `TerminalResizeTests.heightShrinkClampsDisplacedCursor`
+  pinned the old behavior (a wrap kept on another row's cell); it now
+  expects the wrap cleared.
 
 ### Review findings
 
