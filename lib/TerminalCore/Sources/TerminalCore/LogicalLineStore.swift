@@ -1238,6 +1238,21 @@ extension Terminal {
             ) { cursor in
                 cursors.append(cursor)
             }
+            // The rows go back in the live grid's form, not the painted one. The live grid holds
+            // a wide wrap as a blank margin under `.wideWrap` and re-derives the spacer from its
+            // follower (`DisplayRowProjector.derivesOwnSpacer`). The painted walk already derived
+            // that spacer for every row whose follower is retained; left as a cell, admission
+            // would store it again ahead of its wide head.
+            for index in handedBack.indices {
+                guard let margin = handedBack[index].cells.last, margin.kind == .spacerHead else {
+                    continue
+                }
+                handedBack[index].cells[handedBack[index].cells.count - 1] = Terminal.GridCell(
+                    kind: .padding,
+                    styleId: margin.styleId
+                )
+                handedBack[index].marginProvenance = .wideWrap
+            }
             if let styleId = pendingMarginStyleId, var row = handedBack.last {
                 precondition(
                     row.cells.count == width - 1,

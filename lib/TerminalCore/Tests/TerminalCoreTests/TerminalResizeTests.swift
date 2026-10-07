@@ -668,6 +668,30 @@ struct TerminalResizeTests {
         expectValidGrid(cluster)
     }
 
+    @Test("history pulled back above a wide-wrap spacer goes back to history whole")
+    func pulledWideWrapRowsReturnToHistoryWhole() throws {
+        // Intent: a row that height growth pulls out of history comes back in the live grid's
+        //   form, so pushing it into history again keeps the line's text and wide pairs.
+        // Why it exists: the pull handed back each row as history paints it, with the spacer
+        //   before a wide head stored as a cell. A later shrink admitted that spacer to a
+        //   record with no wide head yet, which fails a debug assertion in the store.
+        // Scenario: plan/2026-10-02-1848/FU9.
+        var terminal = try #require(Terminal(columns: 8, rows: 4))
+        terminal.feed(Array("\u{1B}[3;1Habcde\u{3042}".utf8))
+        terminal.feed(Array("\u{1B}[3;1Habcde\u{3042}".utf8))
+        terminal.feed(Array("\u{3042}".utf8))
+        let expected = terminal.fullHistoryText
+
+        terminal.resize(columns: 3, rows: 1)
+        terminal.resize(columns: 3, rows: 6)
+        #expect(terminal.geometry.rows[3].cells.map(\.kind) == [.narrow, .narrow, .spacerHead])
+        terminal.feed(Array("\u{1B}[5;1H".utf8))
+        terminal.resize(columns: 7, rows: 1)
+
+        #expect(terminal.fullHistoryText == expected)
+        expectValidGrid(terminal)
+    }
+
     @Test("width growth pulls reflowed history into the viewport")
     func widthGrowthPullsHistory() throws {
         var terminal = try #require(Terminal(columns: 4, rows: 2))

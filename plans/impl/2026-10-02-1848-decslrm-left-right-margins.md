@@ -252,7 +252,7 @@ replanning, which is less than what nvim's full repaint costs today.
 - [x] 16. fix(terminal): state sync keeps the wrap claim of a soft-wrapped row that stops short of the margin
 - [x] 17. fix(terminal): state sync keeps a spacer head that ends a soft-wrapped row before a wide character
 - [x] 18. test(terminal): pin that state sync keeps the cell geometry after a wide glyph prints over a wide-wrap spacer
-- [ ] 19. fix(terminal): a resize never stores a wide tail or spacer head without its wide head
+- [x] 19. fix(terminal): a resize never stores a wide tail or spacer head without its wide head
 - [ ] 20. docs(terminal): document the private OSC 133;S state-sync keys
 - [ ] 21. test(terminal): run PO7, the nvim left-split acceptance check, in a launch slot
 - [ ] 22. perf(terminal): run the deferred PO8 benchmark for entries 2-11 against e381391b and record the verdicts. Measure 8a538a4a, 93894c07, and the final HEAD after entry 11, each against e381391b.
@@ -480,6 +480,18 @@ replanning, which is less than what nvim's full repaint costs today.
   `.wideWrap` provenance. Commit 17's `wrap=wide` fixed it. The new test
   fails when that value is mapped back to `soft` and passes at HEAD
   (probed).
+- Commit 19: the bad state came from `LogicalLineStore.swift#truncateTail`,
+  the one path that moves history rows into the live grid. It handed rows
+  back as history paints them. Only the last row got the live form, a blank
+  margin under `.wideWrap`. Every earlier row that wrapped before a wide
+  head kept the derived `.spacerHead` as a stored cell with `.content`
+  provenance. A later shrink admitted that cell ahead of its wide head. In
+  FU9, the 3x6 growth pulls row 3 back that way, and the shrink to one row
+  admits it. `truncateTail` now hands back every row in the live form, so
+  admission's existing `.wideWrap` rule drops the blank. The assertion is
+  unchanged. `TerminalLogicalLineStoreTests.truncatingTheTailHandsBackTheDerivedSpacers`
+  pinned the painted form. It now expects the live form and still checks
+  that the fold runs before the cut.
 
 ### Review findings
 

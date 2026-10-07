@@ -2936,8 +2936,10 @@ struct TerminalLogicalLineStoreTests {
 
     @Test("Tail truncation folds every handed-back row before cutting any of them")
     func truncatingTheTailHandsBackTheDerivedSpacers() {
-        // Intent: a handed-back display row that ends in a derived `.spacerHead` still carries
-        //   that cell, with the following wide head's style.
+        // Intent: a handed-back display row that folded a `.spacerHead` still carries that
+        //   column, with the following wide head's style. It carries it in the live grid's
+        //   form: a blank margin under `.wideWrap`, which the projection turns back into the
+        //   spacer, so admitting the row again stores no spacer ahead of its wide head.
         // Why it exists: `truncateTail`'s fold-before-cut order is load-bearing -- a display
         //   row's trailing spacer is re-derived from the wide head that *follows* it (`31/I1`),
         //   so cutting one row at a time while folding drops exactly that column on a height
@@ -2966,8 +2968,10 @@ struct TerminalLogicalLineStoreTests {
         #expect(handedBack.count == 2)
         // The earlier of the two precedes a wide head that the later one starts with, so its
         // last column is a spacer the fold has to synthesize before the cut removes that head.
-        #expect(handedBack[0].cell(at: 2).kind == .spacerHead)
+        #expect(handedBack[0].cells.count == 3)
+        #expect(handedBack[0].cell(at: 2).kind == .padding)
         #expect(handedBack[0].cell(at: 2).styleId == 9)
+        #expect(handedBack[0].marginProvenance == .wideWrap)
         #expect(handedBack[1].cell(at: 0).kind == .wideHead)
         #expect(store.grandDisplayRowTotal == 3)
         #expect(store.independentDisplayRowRecount() == 3)
