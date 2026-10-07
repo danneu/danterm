@@ -150,6 +150,63 @@ switches. `D`, `L`, `I`, and `N` are parsed but no integration emits them. The
 derivation of each choice is in
 [docs/research/24-osc-133-dialect/dialect.md](research/24-osc-133-dialect/dialect.md).
 
+### Private `OSC 133;S` state keys
+
+`S` is DanTerm's own action. It is not part of the OSC 133 dialect, and no
+shell integration emits it. State sync uses it to rebuild a pane on a replica:
+it carries state that no standard sequence can set
+(`lib/TerminalCore/Sources/TerminalCore/TerminalStateSynchronizationEncoder.swift`).
+The replica reads it in
+`lib/TerminalCore/Sources/TerminalCore/Terminal.swift#applySemanticSynchronizationState`.
+That function applies the keys in a fixed order, whatever order they arrive in.
+It ignores an unknown key, and it ignores a known key with a value it does not
+accept. `S` itself prints nothing and moves no cursor.
+
+The parser does not check where `S` comes from. Any program that writes to the
+pane can send these keys and rewrite the state below. The keys give a program
+no reach beyond its own pane: they change only how rows wrap, how the next
+print behaves, and how the prompt redraws, which the program could also change
+with ordinary output.
+
+Three keys act on the cursor's row or the cursor itself:
+
+| key | values | effect |
+|---|---|---|
+| `mark` | `none`, `prompt`, `continuation`, `output`, `vacated` | Sets the semantic mark of the cursor's row. |
+| `wrap` | `hard`, `soft`, `stale`, `hard-erased`, `wide`, `hard-wide` | Sets the cursor row's wrap claim and its margin provenance (see below). |
+| `pending-wrap` | `1` | Latches a pending wrap, but only when the cursor is on the column where a print would wrap. Elsewhere the key does nothing. |
+
+Each `wrap` value sets two fields of the row together. One is the wrap claim:
+whether the row's line continues on the next row. The other is the margin
+provenance, `Terminal.swift#MarginProvenance`: what last wrote the row's last
+cell.
+
+| value | wrap claim | provenance | meaning |
+|---|---|---|---|
+| `hard` | no | `content` | The line ends here. |
+| `soft` | yes | `content` | The line continues. A print reached the margin. |
+| `stale` | yes | `erase` | An erase wrote the margin after the wrap, so the claim no longer counts as a line break. |
+| `hard-erased` | no | `erase` | The line ends, and an erase wrote the margin. A saved pending wrap restored over that cell does not make the row continue. |
+| `wide` | yes | `wideWrap` | The line continues because a wide character did not fit. The margin shows a spacer head derived from the wide head on the next row. |
+| `hard-wide` | no | `wideWrap` | As `wide`, with the claim removed. The provenance stays until something reclaims the wrap. |
+
+The encoder sends one value for every pair of claim and provenance, so a row
+state never loses part of its row. It sends `mark` and `wrap` once per painted
+row, and again for the cursor's row at the end, where they overwrite what the
+paint left. It sends `pending-wrap=1` when the source's cursor holds a pending
+wrap that a print could not latch without changing the cell under it
+(`TerminalStateSynchronizationEncoder.swift#appendLivePendingWrap`). The paint
+also uses it to reach the row after a soft-wrapped row whose cells stop short
+of the margin. The right-edge check keeps the key from latching a wrap
+mid-row.
+
+The other keys restore printer and shell state. `redraw=0|1|last` has the same
+meaning as on `A`. `repeat=none` clears the memory of the last printed
+character, and `repeat-add=<width>:<scalars>` extends it, both for REP.
+`cluster=none` or `cluster=<row>,<column>,<class>,<state>` restores the open
+grapheme cluster. `charset=` and `charset-saved=` restore the live and the
+saved character sets.
+
 ### Which button a macOS gesture reports
 
 `legacy-and-sgr-mouse` says which encodings DanTerm speaks, not which button a

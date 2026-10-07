@@ -253,7 +253,7 @@ replanning, which is less than what nvim's full repaint costs today.
 - [x] 17. fix(terminal): state sync keeps a spacer head that ends a soft-wrapped row before a wide character
 - [x] 18. test(terminal): pin that state sync keeps the cell geometry after a wide glyph prints over a wide-wrap spacer
 - [x] 19. fix(terminal): a resize never stores a wide tail or spacer head without its wide head
-- [ ] 20. docs(terminal): document the private OSC 133;S state-sync keys
+- [x] 20. docs(terminal): document the private OSC 133;S state-sync keys
 - [ ] 21. test(terminal): run PO7, the nvim left-split acceptance check, in a launch slot
 - [ ] 22. perf(terminal): run the deferred PO8 benchmark for entries 2-11 against e381391b and record the verdicts. Measure 8a538a4a, 93894c07, and the final HEAD after entry 11, each against e381391b.
 
@@ -492,6 +492,10 @@ replanning, which is less than what nvim's full repaint costs today.
   unchanged. `TerminalLogicalLineStoreTests.truncatingTheTailHandsBackTheDerivedSpacers`
   pinned the painted form. It now expects the live form and still checks
   that the fold runs before the cut.
+- Commit 20: the keys live in `docs/terminal-capabilities.md`, under OSC
+  133, because that doc is the contract for what the parser accepts, and
+  any program can send them. The section lists every `S` key, not only
+  `wrap`, `mark`, and `pending-wrap`, so the list is complete.
 
 ### Review findings
 
