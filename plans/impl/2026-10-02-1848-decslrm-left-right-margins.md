@@ -239,7 +239,7 @@ replanning, which is less than what nvim's full repaint costs today.
 - [x] 3. feat(terminal): left/right margins (DECLRMM mode 69, DECSLRM) with reports, row damage, and state sync
 - [x] 4. fix(terminal): state sync latches a saved pending wrap under the margins it was saved with
 - [x] 5. fix(terminal): a narrow scroll that reaches the last column keeps the moved cell on a wide-wrapped row
-- [ ] 6. fix(terminal): an inactive screen never holds a pending wrap, so state sync cannot trip its precondition
+- [x] 6. fix(terminal): an inactive screen never holds a pending wrap, so state sync cannot trip its precondition
 - [ ] 7. perf(terminal): run the deferred PO8 benchmark for entries 2-6 against e381391b and record the verdicts. Measure 8a538a4a, 93894c07, and the final HEAD after entry 6, each against e381391b.
 
 ## Implementation notes
@@ -301,6 +301,13 @@ replanning, which is less than what nvim's full repaint costs today.
   `.content`, as a print does, and a vacated blank sets `.erase`, as EL does.
   So a wide-wrap row no longer re-derives a moved cell as a spacer, and a row
   whose last cell the move blanked no longer joins the next row in history.
+- Commit 6: the new seeded test in `TerminalStateSynchronizationTests` found
+  three more state-sync crashes and one divergence besides entry 6. They are
+  FU3 (upgraded: it crashes), FU5 and FU6. The test leaves out the inputs
+  that reach them: it never resets mode 69, and it sends no DECSC, line feed,
+  or wide glyph. It enters the alternate screen only from the primary. Its
+  prints are mostly single characters, so pending wraps are common. Without
+  the entry 6 fix it fails on that precondition; with the fix it passes.
 
 ### Review findings
 
@@ -370,9 +377,29 @@ A review of commit 93894c07 found two major bugs. Entries 4 and 5 fix them.
   width at wrap time, but a pending wrap latched at a narrower right margin
   survives `CSI ?69l`. Probe, 8x3: `CSI ?69h`, `CSI 1;4 s`, `abcd`,
   `CSI ?69l`, `X` → fullHistoryText `"abcd    X"`. Fix: mark only when
-  cursor.column == columnCount - 1.
+  cursor.column == columnCount - 1. This also crashes state sync, so it
+  crashes the app on reconnect: the same probe, then encode the state, fails
+  the encoder's precondition "a projected soft-wrapped row must reach its
+  margin". Commit 3 introduced it.
 - [ ] FU4. DECRC under DECOM clamps to the left margin. xterm's
   `references/xterm/cursor.c#CursorSet` clamps the column to 0. Example:
   `ESC 7` at column 0 with DECOM set, then `CSI ?69h`, `CSI 3;6 s`, `ESC 8`:
   xterm restores column 0, DanTerm column 2. The row clamp has the same
   divergence, and it predates this work.
+- [ ] FU5. State sync crashes when a saved slot holds a pending wrap over a
+  cell that something later blanked. The encoder's precondition "pending wrap
+  must be backed by the cell that reached the margin" fails, so the app
+  crashes on reconnect. This predates the plan: every probe below crashes at
+  e381391b. Probes, 6x3, each followed by an encode: `abcdef`, `ESC 7`,
+  `CSI 2J`; `CSI 3;1 H`, `abcdef`, `ESC 7`, `CR LF` (a scroll);
+  `CSI ?47h`, `abcdef`, `ESC 7`, `CSI ?47l`, `CSI ?1049h`, `CSI ?1049l`
+  (1049 entry clears the alternate grid under its slot). xterm keeps the
+  slot's wrap flag whatever happens to the cell
+  (`references/xterm/cursor.c#CursorRestoreFlags`), so the ideal fix is
+  for the encoder to stop needing a backing cell, not for the terminal to
+  drop the flag.
+- [ ] FU6. State sync diverges after a wide glyph prints over a row that
+  holds a wide-wrap spacer. Probe, 6x3: `CSI ?1049h`, `ESC 7`, `ab`, `ESC 7`,
+  `ab`, `CSI 4 G`, `ab界`, `ESC 8`, `界`, then sync. Screen text matches
+  (`"ab界b \n界    \n      "`), but the replica's cell geometry differs.
+  This predates the plan: it diverges at e381391b too.

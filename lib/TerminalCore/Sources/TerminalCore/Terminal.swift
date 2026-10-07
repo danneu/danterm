@@ -7945,6 +7945,10 @@ public struct Terminal: Equatable, Sendable {
     private mutating func swapActiveScreen() {
         viewportNumbering.value &+= 1
         let carriedCursor = screen.cursor
+        // The swap back carries the live cursor in and clears this anyway, so an inactive
+        // screen's pending wrap means nothing. Clearing it on the way out keeps one true: every
+        // pending wrap was latched under the margins now in force, which state sync relies on.
+        screen.isPendingWrap = false
         var ownership = ScreenOwnership.primaryLive(alternate: nil)
         swap(&ownership, &screenOwnership)
         switch ownership {

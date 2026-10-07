@@ -641,7 +641,66 @@ struct TerminalStateSynchronizationTests {
         }
     }
 
+    @Test("seeded synchronization round trips screen switches under left/right margins")
+    func seededMarginScreenSwitchRoundTrips() throws {
+        // Intent: reproduce every observable row and cell, and the next output's effect, after
+        //   mixed prints, screen switches, and margin changes.
+        // Why it exists: the seeded row-shape stream never switched screens or set margins, so
+        //   it missed a pending wrap that an inactive screen kept from narrower margins.
+        // Scenario: one fixed random stream drives 300 small terminals through prints, cursor
+        //   jumps, modes 47, 1049 and 69, and DECSLRM before their state fences. It enters the
+        //   alternate screen only from the primary, never resets mode 69, and sends no DECSC,
+        //   line feed, or wide glyph: bugs in those paths are open
+        //   (plan/2026-10-02-1848/FU3, FU5, FU6).
+        var random = SynchronizationRandom(state: 69)
+        func pick(_ count: UInt64) -> UInt64 { (random.next() >> 32) % count }
+        for iteration in 0..<300 {
+            var source = try #require(Terminal(columns: 6, rows: 3))
+            for _ in 0..<20 {
+                let bytes: String = switch pick(12) {
+                case 0, 1: "a"
+                case 2: "bcd"
+                case 3: "\u{1B}[\(pick(3) + 1);\(pick(6) + 1)H"
+                case 4, 5, 6: "\u{1B}[?69h"
+                case 7, 8: "\u{1B}[\(pick(3) + 1);\(pick(3) + 4)s"
+                default:
+                    "\u{1B}[?\(pick(2) == 0 ? "47" : "1049")"
+                        + (source.isAlternateScreenActive ? "l" : "h")
+                }
+                source.feed(Array(bytes.utf8))
+            }
+
+            var replica = try replicate(source)
+            expectObservableState(replica, equals: source, phase: "seeded iteration \(iteration)")
+            expectSameMarginState(replica, source)
+            let continuation = Array("X\u{1B}[?47l\u{1B}[?1049lY".utf8)
+            source.feed(continuation)
+            replica.feed(continuation)
+            expectObservableState(replica, equals: source, phase: "seeded continuation \(iteration)")
+        }
+    }
+
     #if os(macOS)
+    @Test("an inactive primary screen's pending wrap from narrower margins can be synchronized")
+    func inactivePrimaryPendingWrapSynchronizes() async {
+        // Intent: state sync encodes a terminal whose inactive primary screen latched a pending
+        //   wrap at a right margin the live screen has since narrowed.
+        // Why it exists: the encoder replays the primary's control state while the alternate
+        //   screen is live, and the screen going out kept its pending wrap. The encoder's
+        //   pending-wrap precondition then failed, and every pane encodes on reconnect.
+        // Scenario: the probe from the review of commit 6c1a3cd3.
+        await #expect(processExitsWith: .success) {
+            guard var source = Terminal(columns: 8, rows: 3) else { return }
+            source.feed(Array("\u{1B}[?69h\u{1B}[1;5sabcde\u{1B}[?47h\u{1B}[1;3s".utf8))
+            _ = source.stateSynchronization
+        }
+        await #expect(processExitsWith: .success) {
+            guard var source = Terminal(columns: 8, rows: 3) else { return }
+            source.feed(Array("\u{1B}[?69h\u{1B}[1;5sabcde\u{1B}[?1049h\u{1B}[1;3s".utf8))
+            _ = source.stateSynchronization
+        }
+    }
+
     @Test("a projected soft wrap that stops before the margin cannot be synchronized")
     func rejectsSoftWrapThatCannotReachItsMargin() async {
         // Intent: reject a soft-wrapped projected row whose bytes cannot position the replica at
