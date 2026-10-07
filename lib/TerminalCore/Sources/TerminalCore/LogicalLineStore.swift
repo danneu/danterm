@@ -1230,14 +1230,19 @@ extension Terminal {
             // folding a row once the row below it has already been cut away loses the column
             // the spacer occupied. Cutting from the back one row at a time and folding as it
             // went dropped exactly that cell on a height grow.
-            var handedBack: [Terminal.GridRow] = []
+            //
+            // The walk starts one row above the cut when there is one, because that row is
+            // the one the cut leaves at the open tail's end, and its cursor says whether it
+            // deferred the first handed-back wide head. Locating it and advancing costs the same
+            // fold as locating the first handed-back row.
+            let firstHandedBackRow = grandDisplayRowTotal - count
+            let rowAbove = firstHandedBackRow > 0 ? locate(displayRow: firstHandedBackRow - 1) : nil
+            let first = firstHandedBackRow > 0
+                ? rowAbove.flatMap(advance)
+                : locate(displayRow: firstHandedBackRow)
             var cursors: [DisplayRowCursor] = []
             cursors.reserveCapacity(count)
-            handedBack = paintedDisplayRows(
-                in: (grandDisplayRowTotal - count)..<grandDisplayRowTotal
-            ) { cursor in
-                cursors.append(cursor)
-            }
+            var handedBack = paintedRows(from: first, count: count) { cursors.append($0) }
             // The rows go back in the live grid's form, not the painted one. The live grid holds
             // a wide wrap as a blank margin under `.wideWrap` and re-derives the spacer from its
             // follower (`DisplayRowProjector.derivesOwnSpacer`). The painted walk already derived
@@ -1263,21 +1268,41 @@ extension Terminal {
                     row.marginProvenance = .wideWrap
                 }
                 handedBack[handedBack.count - 1] = row
-                pendingMarginStyleId = nil
-            } else if let head = follower,
-                      head.kind == .wideHead,
-                      var row = handedBack.last,
-                      row.isSoftWrapped,
-                      row.cells.count == width - 1
-            {
-                row.cells.append(Terminal.GridCell(kind: .padding, styleId: head.styleId))
-                row.marginProvenance = .wideWrap
-                handedBack[handedBack.count - 1] = row
             }
             for cursor in cursors.reversed() {
                 removeDisplayRowFromTail(at: cursor)
             }
+            leaveAdmissionFormAfterPullBack(
+                rowAboveDefersHead: (rowAbove?.spacerRecordIndex ?? -1) >= 0,
+                firstHandedBack: handedBack.first?.cells.first
+            )
             return handedBack
+        }
+
+        /// The last step of both pull-backs, `truncateTail` and the width change's
+        /// `pullBackOpenTailRemainder`: it leaves the open tail in the one form admission makes.
+        ///
+        /// A cut that lands on a wide head the fold deferred leaves the row above it one cell
+        /// short, where the wide wrap skipped the margin. Admission keeps that blank as the
+        /// pending margin, and the seam's projection and the next admission both read it. A cut
+        /// that left the row short with no pending margin lost the spacer at the seam, and the
+        /// blank was gone when a later print replaced the wide head. Any other cut leaves no
+        /// skipped blank, so the pending margin is cleared.
+        ///
+        /// Each caller passes the deferral its own fold already found, so this step walks no
+        /// cell; the tail-pull work tests pin one fold per pull. The margin stays stored rather
+        /// than derived from the fold: admission records the blank's own style, which the fold
+        /// cannot know. Here the blank takes the wide head's style, as the spacer the fold
+        /// derived for it did.
+        private mutating func leaveAdmissionFormAfterPullBack(
+            rowAboveDefersHead: Bool,
+            firstHandedBack: Terminal.GridCell?
+        ) {
+            pendingMarginStyleId = nil
+            guard rowAboveDefersHead, let head = firstHandedBack, head.kind == .wideHead,
+                  openTailRecord() != nil
+            else { return }
+            pendingMarginStyleId = head.styleId
         }
 
         private mutating func removeDisplayRowFromTail(at cursor: DisplayRowCursor) {
@@ -1308,21 +1333,25 @@ extension Terminal {
         private func lastRowRange(
             ofRecordAt offset: Int,
             cellCount: Int
-        ) -> (start: Int, end: Int, rowCount: Int) {
+        ) -> (start: Int, end: Int, rowCount: Int, rowAboveDefersHead: Bool) {
             var start = 0
             var end = cellCount
             var rowCount = 0
+            var rowAboveDefersHead = false
+            var lastDefersHead = false
             Instrument.rowBoundaryCellWalk.record(count: cellCount)
             LogicalLineFold.enumerateRows(
                 cellCount: cellCount,
                 width: width,
                 isWideHead: { self.isWideHead(recordAt: offset, cell: $0) }
-            ) { rowIndex, rowStart, rowEnd, _ in
+            ) { rowIndex, rowStart, rowEnd, spacer in
                 start = rowStart
                 end = rowEnd
                 rowCount = rowIndex + 1
+                rowAboveDefersHead = lastDefersHead
+                lastDefersHead = spacer
             }
-            return (start, end, rowCount)
+            return (start, end, rowCount, rowAboveDefersHead)
         }
 
         private mutating func dropTailRecord(at offset: Int) {
@@ -1449,6 +1478,10 @@ extension Terminal {
             } else {
                 cutTail(to: last.start, from: last.end, at: offset)
             }
+            leaveAdmissionFormAfterPullBack(
+                rowAboveDefersHead: last.rowAboveDefersHead,
+                firstHandedBack: row.cells.first
+            )
             return row
         }
 
@@ -2099,15 +2132,27 @@ extension Terminal {
             let lowerBound = max(0, range.lowerBound)
             let upperBound = min(grandDisplayRowTotal, range.upperBound)
             guard lowerBound < upperBound else { return [] }
+            return paintedRows(
+                from: locate(displayRow: lowerBound),
+                count: upperBound - lowerBound,
+                onCursor: onCursor
+            )
+        }
 
-            Instrument.retainedRowMaterialization.record(count: upperBound - lowerBound)
+        /// Paints up to `count` contiguous rows from an already located first cursor.
+        private func paintedRows(
+            from first: DisplayRowCursor?,
+            count: Int,
+            onCursor: ((DisplayRowCursor) -> Void)? = nil
+        ) -> [Terminal.GridRow] {
+            Instrument.retainedRowMaterialization.record(count: count)
             var result: [Terminal.GridRow] = []
-            result.reserveCapacity(upperBound - lowerBound)
-            var cursor = locate(displayRow: lowerBound)
-            while let current = cursor, result.count < upperBound - lowerBound {
+            result.reserveCapacity(count)
+            var cursor = first
+            while let current = cursor, result.count < count {
                 onCursor?(current)
                 result.append(paintedRow(at: current))
-                if result.count < upperBound - lowerBound {
+                if result.count < count {
                     cursor = advance(current)
                 }
             }

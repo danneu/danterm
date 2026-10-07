@@ -692,6 +692,54 @@ struct TerminalResizeTests {
         expectValidGrid(terminal)
     }
 
+    @Test("a height pull that cuts history before a wide head leaves history as admission does")
+    func heightPullBeforeWideHeadLeavesAdmissionForm() throws {
+        // Intent: history above a pull-back cut looks the same as history that never had rows
+        //   pulled out of it, when the cut lands on a wide head the row above deferred.
+        // Why it exists: the cut left the row above one cell short with no pending margin, a
+        //   form admission never makes, so its margin lost its spacer and a later overwrite
+        //   of the wide head moved the text one column.
+        // Scenario: the review of 3c3b3125, repro A.
+        let bytes = Array("abcdefg\u{3042}xy\r\nq".utf8)
+        var pulled = try #require(Terminal(columns: 8, rows: 1))
+        pulled.feed(bytes)
+        pulled.resize(columns: 8, rows: 2)
+        var fresh = try #require(Terminal(columns: 8, rows: 2))
+        fresh.feed(bytes)
+        #expect(pulled.rowStructure == fresh.rowStructure)
+
+        for index in [0, 1] {
+            var terminal = index == 0 ? pulled : fresh
+            terminal.feed(Array("\u{1B}[1;1HZ".utf8))
+            terminal.resize(columns: 8, rows: 1)
+            if index == 0 { pulled = terminal } else { fresh = terminal }
+        }
+        #expect(pulled.fullHistoryText == fresh.fullHistoryText)
+        expectValidGrid(pulled)
+    }
+
+    @Test("a width pull that cuts history before a wide head leaves history as admission does")
+    func widthPullBeforeWideHeadLeavesAdmissionForm() throws {
+        // Intent: the width change's pull-back of the open tail's last row leaves the same
+        //   history admission would, when the row it pulls starts with a deferred wide head.
+        // Why it exists: as in the height case, the cut dropped the pending margin, so the
+        //   blank before the overwritten wide head read as nothing, and a later resize that
+        //   refolded it gave the text a column it did not have before.
+        // Scenario: the review of 3c3b3125, repro B.
+        var terminal = try #require(Terminal(columns: 3, rows: 5))
+        terminal.feed(Array("\u{1B}[99;1Habcdefg\u{3042}xy".utf8))
+        terminal.resize(columns: 8, rows: 1)
+        terminal.feed(Array("\u{1B}[2;1HZ".utf8))
+        // The four blank rows above the text are the ones the 3x5 start pushed into history.
+        // `Z` replaced the wide head, so the blank its wide wrap skipped is now content.
+        #expect(terminal.fullHistoryText == "\n\n\n\nabcdefg Z xy")
+
+        let before = terminal.fullHistoryText
+        terminal.resize(columns: 6, rows: 6)
+        #expect(terminal.fullHistoryText == before)
+        expectValidGrid(terminal)
+    }
+
     @Test("width growth pulls reflowed history into the viewport")
     func widthGrowthPullsHistory() throws {
         var terminal = try #require(Terminal(columns: 4, rows: 2))

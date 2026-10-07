@@ -257,7 +257,7 @@ replanning, which is less than what nvim's full repaint costs today.
 - [x] 21. test(terminal): run PO7, the nvim left-split acceptance check, in a launch slot
 - [x] 22. fix(terminal): state sync wraps into the next row with a neutral pen, so a scroll fills no background
 - [x] 23. fix(terminal): state sync erases the row a deferred wide head opens in the default pen
-- [ ] 24. fix(terminal): both history pull-backs leave the open tail's pending margin as admission does
+- [x] 24. fix(terminal): both history pull-backs leave the open tail's pending margin as admission does
 - [ ] 25. test(terminal): rerun PO7's cut-frame half with an isolated copy of the user's nvim config
 - [ ] 26. perf(terminal): run the deferred PO8 benchmark for entries 2-11 against e381391b and record the verdicts. Measure 8a538a4a, 93894c07, and the final HEAD after entry 11, each against e381391b.
 
@@ -485,7 +485,10 @@ replanning, which is less than what nvim's full repaint costs today.
   fails when that value is mapped back to `soft` and passes at HEAD
   (probed).
 - Commit 19: the bad state came from `LogicalLineStore.swift#truncateTail`,
-  the one path that moves history rows into the live grid. It handed rows
+  which moves history rows into the live grid. (Correction from the review
+  of 3c3b3125: this note and that commit's body called it the one such
+  path. The width change's `pullBackOpenTailRemainder` is the other.) It
+  handed rows
   back as history paints them. Only the last row got the live form, a blank
   margin under `.wideWrap`. Every earlier row that wrapped before a wide
   head kept the derived `.spacerHead` as a stored cell with `.content`
@@ -583,6 +586,26 @@ replanning, which is less than what nvim's full repaint costs today.
   the entry 19 review's O1 already pass at HEAD; they are pinned in the
   same test, so O1 is closed either way. The reviewer's fuzz harness was
   not rerun: it lives in the scratchpad, outside the tree.
+- Commit 24: both pull-backs now end with one step,
+  `LogicalLineStore.swift#leaveAdmissionFormAfterPullBack`. It clears the
+  pending margin, then sets it to the wide head's style when the row the
+  cut leaves at the open tail's end deferred that head. That is the form
+  admission leaves. The pending margin stays stored, not derived from the
+  fold. Admission keeps the blank's own style, which the fold cannot know,
+  so deriving it would lose a colored blank. Each caller passes the
+  deferral its own fold already found. A first version walked the record
+  again, and the tail-pull work tests in `TerminalLogicalLineStoreTests`
+  caught the extra walk. So `truncateTail` now locates the row above the
+  cut and advances from it, which costs the same fold, and `lastRowRange`
+  reports whether the row above the last one deferred a head.
+  `truncateTail` lost its branch that completed a short last row from the
+  live follower. It only patched a short row with no pending margin, the
+  form that cannot exist now. The store test that expects a blank margin is
+  renamed `truncatingTheTailKeepsTheWideWrapMargin` (m2). The reviewer's
+  fuzz, rerun at its default seed: 0 sync and 0 resize-text differences,
+  and 32 post-sync differences (6 without SGR), matching the reviewer's
+  patched run. The entry 23 review's c17 case 3291 still diverges; it is
+  logged under `## Out of scope findings`.
 
 ### Review findings
 
@@ -936,3 +959,10 @@ Review of 3c3b3125 (entry 19):
     `OSC 133;A` (fuzz cases 3023 and 3065).
   - Fuzz case 30173: history text `abcdああ` against `abcd ああ`.
   - Fuzz cases 29023 and 32646: fill-style differences.
+- From the entry 23 review, c17 fuzz case 3291. It still diverges after
+  entry 24 and has no pull-back after its resize, so it is likely a
+  different cause. Repro, 7x6: `CSI 44m CSI K`, `CSI ?69l`, resize to 2x4,
+  `CSI 2J`, `CSI 1;6H`, `CSI 2;1H`, `abcあ`, `xy`, `CSI 3;1H`, `abcdeあ`,
+  `CSI ?6h CSI 2;2H` twice, `CSI ?1049h`, then sync. The replica's history
+  row 2 (the `c` row, the open history tail's last row) has a blue fill;
+  the source's has none. Without the final `CSI ?1049h` it round-trips.

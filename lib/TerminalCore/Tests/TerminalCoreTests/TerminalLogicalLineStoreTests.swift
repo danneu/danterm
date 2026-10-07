@@ -2935,7 +2935,7 @@ struct TerminalLogicalLineStoreTests {
     }
 
     @Test("Tail truncation folds every handed-back row before cutting any of them")
-    func truncatingTheTailHandsBackTheDerivedSpacers() {
+    func truncatingTheTailKeepsTheWideWrapMargin() {
         // Intent: a handed-back display row that folded a `.spacerHead` still carries that
         //   column, with the following wide head's style. It carries it in the live grid's
         //   form: a blank margin under `.wideWrap`, which the projection turns back into the
