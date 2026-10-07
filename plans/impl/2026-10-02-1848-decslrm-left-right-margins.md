@@ -256,7 +256,10 @@ replanning, which is less than what nvim's full repaint costs today.
 - [x] 20. docs(terminal): document the private OSC 133;S state-sync keys
 - [x] 21. test(terminal): run PO7, the nvim left-split acceptance check, in a launch slot
 - [x] 22. fix(terminal): state sync wraps into the next row with a neutral pen, so a scroll fills no background
-- [ ] 23. perf(terminal): run the deferred PO8 benchmark for entries 2-11 against e381391b and record the verdicts. Measure 8a538a4a, 93894c07, and the final HEAD after entry 11, each against e381391b.
+- [x] 23. fix(terminal): state sync erases the row a deferred wide head opens in the default pen
+- [ ] 24. fix(terminal): both history pull-backs leave the open tail's pending margin as admission does
+- [ ] 25. test(terminal): rerun PO7's cut-frame half with an isolated copy of the user's nvim config
+- [ ] 26. perf(terminal): run the deferred PO8 benchmark for entries 2-11 against e381391b and record the verdicts. Measure 8a538a4a, 93894c07, and the final HEAD after entry 11, each against e381391b.
 
 ## Implementation notes
 
@@ -553,7 +556,11 @@ replanning, which is less than what nvim's full repaint costs today.
   head is the one print that still wraps in its own pen, because only a wide
   character that does not fit makes the replica's wide wrap. A test with a
   colored wide head after `ab` on 3x1 round-trips, so it is pinned, not
-  changed.
+  changed. Correction (from the review of 5e3dce4e): that case passed only
+  because the source scrolled blue too. The deferred head's wrap can fill
+  the row it opens in the head's pen, and entry 23 fixes that. Commit
+  5e3dce4e's body says the case round-trips, which is true only of that
+  input.
 - Commit 22: the `wrap=wide` gate was small, so it is folded in, not logged
   as a follow-up. `wide` and `hard-wide` apply only when the cursor row's
   margin cell is padding, which is what a wide wrap leaves. The replica's
@@ -566,6 +573,16 @@ replanning, which is less than what nvim's full repaint costs today.
   is needed only to undo the mark that the `appendSemanticState` replay
   (`133;P` and its kin) stamps. The encoder comment and the capability doc
   now say so.
+- After commit 22, two reviews added entries 23-25 and promoted FU11 to
+  entry 25. The benchmark is now entry 26 and keeps its text.
+- Commit 23: right after the deferred wide head, the writer erases the rest
+  of the row the head opens (`CSI <columns-2> X`) in the default pen, with
+  no condition. So the paint never trusts what a scroll during the paint
+  leaves there, background or foreground. The row's own state comes after
+  its paint, so the erase's provenance does not survive. The two cases from
+  the entry 19 review's O1 already pass at HEAD; they are pinned in the
+  same test, so O1 is closed either way. The reviewer's fuzz harness was
+  not rerun: it lives in the scratchpad, outside the tree.
 
 ### Review findings
 
@@ -803,6 +820,60 @@ Review of 223e3fee and 3fbae017 (entries 16-17):
 - 3fbae017's body gave a wrong reason for the cursor row's final row state.
   Corrected in entry 22's notes.
 
+Review of 5e3dce4e (entry 22):
+
+- Fuzz at 64869980 / 223e3fee / 3fbae017 / 6819876e / 5e3dce4e: 697 / 331
+  / 63 / 62 / 26 (c8 harness, seed 0xC0FFEE). The newer c17 harness gives
+  77, then 43. No new cases.
+- The `wrap=wide` gate and the docs are correct.
+- **Entry 23 (major).** The deferred wide head prints in its own pen and
+  does not fit, so the replica wraps. If that wrap scrolls during the
+  paint, the erase fills the new row in the head's pen.
+  `Terminal.swift#backgroundEraseStyle` carries the foreground too. The
+  paint then skips that row's default padding, so the fill stays.
+  - Repros: 3x1, `ab` `CSI 44m` `あ` `CSI 0m` `CSI K`, then sync (the
+    replica's row 1 has background 4); 3x2, `xx` CR LF and the same; fuzz
+    case 20663: 4x2, `CSI 44m`, resize to 3x6, `CSI 2;1 H` `abcあ`, resize
+    to 4x1.
+  - Ideal fix: the paint never trusts what a paint-time scroll leaves.
+    Erase the opened row in the default pen, with no condition, which also
+    covers a foreground.
+
+Review of 3c3b3125 (entry 19):
+
+- The fix is correct: 60k fuzz cases with no assertion.
+- **Entry 24 (major, M1).** Both pull-backs leave the history above the
+  cut in a form admission never makes. When a cut lands inside a record
+  just before a wide head, the remaining open record ends one cell short
+  with `pendingMarginStyleId` nil. Admission sets it for every wide wrap
+  (`LogicalLineStore.swift`, in admission's wide-wrap branch), and the
+  projector needs it at the seam.
+  - Paths: `LogicalLineStore.swift#truncateTail` (its cut loop) and
+    `#setWidth` through `#pullBackOpenTailRemainder` (its `cutTail`).
+  - Repro A: compare 8x1, `abcdefgあxy\r\nq`, then resize to 8x2, with
+    8x2 fed the same bytes. The history row structure differs: padding
+    against spacerHead. Sync replays `"abcdefg あxy\nq"`. After
+    `CSI 1;1 H Z` and a resize to 8x1, the text differs by one column.
+  - Repro B: 3x5, `CSI 99;1 H abcdefgあxy`, resize to 8x1, `CSI 2;1 H Z`,
+    which gives `"abcdefgZ xy"`. A resize to 6x6 then gives
+    `"abcdefg Z xy"`.
+  - The reviewer's scratch patch, which set the pending margin after both
+    cuts, took the differences from 51 to 0. Probes: session scratchpad,
+    `r19/`.
+  - Ideal: one shared "cut the open tail" step that leaves admission's
+    form, used by both pull-backs. The pending margin might even be derived
+    from the fold.
+  - Fold in m1: 3c3b3125 and its plan note call `truncateTail` "the one
+    path that moves history rows into the live grid", which is wrong;
+    `setWidth`'s pull-back is the other. Fold in m2: rename
+    `TerminalLogicalLineStoreTests.truncatingTheTailHandsBackTheDerivedSpacers`,
+    which now expects a blank margin.
+- O1 (likely entry 23's bug): 8x1, `abcdef`, `aあb`, `CSI 31 m`,
+  `CSI 3;1 H`, `abcdeあ`, sync, where the replica's cursor-row blanks had
+  foreground 31; and 5x3, `abcdef`, `CSI 31 m`, resize to 4x1,
+  `CSI 1;1 H Z`. Both pass at entry 23's HEAD and are pinned there.
+- O2 is FU12.
+
 ## Follow Up
 
 - [ ] FU1. (Promoted to entry 21.) Run PO7, the manual acceptance check: in a launched slot, compare a
@@ -830,13 +901,17 @@ Review of 223e3fee and 3fbae017 (entries 16-17):
 - [ ] FU10. (Promoted to entry 20.) Document the private `OSC 133;S` row-state keys (`wrap=`,
   `mark=`, and `pending-wrap=`) in `docs/terminal-capabilities.md` or the
   engine design doc. None of them are documented today.
-- [ ] FU11. Rerun the cut-frame half of PO7 with the user's own nvim config,
+- [ ] FU11. (Promoted to entry 25.) Rerun the cut-frame half of PO7 with the user's own nvim config,
   colorscheme, and window size from the incident. Under `nvim --clean`, the
   baseline's redraw for one scroll step stayed between 13 and 25 KB, so
   frames were cut only when nvim read all 60 events at once (commit 21's
   verdict in `Implementation notes`). The claim that cut frames drop sharply
   needs a setup whose baseline redraw for one step nears 64 KB, as the
   incident's did.
+- [ ] FU12. State sync diverges after a resize: 6x1, `CSI 2;6 H`, `ああ`,
+  `CSI 2 J`, `ああ`, sync, then resize both the source and the replica to
+  3x2. The source keeps one more blank soft-wrapped history row than the
+  replica. Root cause unknown (the entry 19 review's O2).
 
 ## Out of scope findings
 

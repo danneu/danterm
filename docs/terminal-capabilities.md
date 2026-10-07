@@ -193,8 +193,9 @@ cell.
 The encoder sends one value for every pair of claim and provenance, so a row
 state never loses part of its row. It sends `mark` and `wrap` once per painted
 row, and again for the cursor's row at the end. That last state undoes the mark
-that the semantic replay (`133;P` and its kin) stamps on the cursor's row. It sends `pending-wrap=1` when the source's cursor holds a pending
-wrap that a print could not latch without changing the cell under it
+that the semantic replay (`133;P` and its kin) stamps on the cursor's row. It
+sends `pending-wrap=1` when the source's cursor holds a pending wrap that a
+print could not latch without changing the cell under it
 (`TerminalStateSynchronizationEncoder.swift#appendLivePendingWrap`). The paint
 also uses it to reach the row after a soft-wrapped row whose cells stop short
 of the margin. The right-edge check keeps the key from latching a wrap

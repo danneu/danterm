@@ -980,6 +980,40 @@ struct TerminalStateSynchronizationTests {
         expectObservableState(replica, equals: source, phase: "printed")
     }
 
+    @Test("state sync erases the row a deferred wide head opens in the default pen", arguments: [
+        (3, 1, [ScriptStep.feed("ab\u{1B}[44mあ\u{1B}[0m\u{1B}[K")]),
+        (3, 2, [.feed("xx\r\nab\u{1B}[44mあ\u{1B}[0m\u{1B}[K")]),
+        (4, 2, [.feed("\u{1B}[44m"), .resize(columns: 3, rows: 6), .feed("\u{1B}[2;1Habcあ"), .resize(columns: 4, rows: 1)]),
+        (8, 1, [.feed("abcdefaあb\u{1B}[31m\u{1B}[3;1Habcdeあ")]),
+        (5, 3, [.feed("abcdef\u{1B}[31m"), .resize(columns: 4, rows: 1), .feed("\u{1B}[1;1HZ")]),
+    ])
+    func synchronizationErasesTheRowADeferredWideHeadOpens(
+        columns: Int,
+        rows: Int,
+        steps: [ScriptStep]
+    ) throws {
+        // Intent: the wide head that the writer prints at the margin to make the replica's wide
+        //   wrap leaves no trace of its pen on the row it opens.
+        // Why it exists: when that wrap scrolled during the paint, the erase filled the new row
+        //   in the head's pen, background and foreground alike, and the paint skipped the row's
+        //   default padding, so the fill stayed (plan/2026-10-02-1848, entry 23; the last two
+        //   cases are the entry 19 review's O1).
+        var source = try #require(Terminal(columns: columns, rows: rows))
+        for step in steps {
+            switch step {
+            case let .feed(text): source.feed(Array(text.utf8))
+            case let .resize(columns, rows): source.resize(columns: columns, rows: rows)
+            }
+        }
+        var replica = try replicate(source)
+        expectObservableState(replica, equals: source, phase: "synchronized")
+
+        let print = Array("Y\r\n\r\n".utf8)
+        source.feed(print)
+        replica.feed(print)
+        expectObservableState(replica, equals: source, phase: "printed")
+    }
+
     @Test("the wide wrap state applies only over a blank margin cell")
     func wideWrapStateNeedsABlankMargin() throws {
         // Intent: `OSC 133;S;wrap=wide` cannot mark a row whose margin holds a printed cell.

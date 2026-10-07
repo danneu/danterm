@@ -760,6 +760,15 @@ struct TerminalStateSynchronizationEncoder {
                     setStyle(encoder.style(for: next.styleId), encoder: encoder)
                     setHyperlink(next.hyperlinkId.flatMap { encoder.hyperlinkTargets[$0] })
                     append(Array(String(describing: deferredWideHead.row.scalars(of: next)).utf8))
+                    // The head wraps in its own pen, the one print that must, and a scroll that
+                    // wrap causes erases the new row in that pen. The paint skips default
+                    // padding, so it erases the rest of that row in the default pen first. The
+                    // row's own state, sent after its paint, overwrites the erase's provenance.
+                    setHyperlink(nil)
+                    setStyle(TerminalStyle(), encoder: encoder)
+                    if encoder.columnCount > 2 {
+                        append("\u{1B}[\(encoder.columnCount - 2)X")
+                    }
                 }
                 setHyperlink(nil)
                 if rowIndex + 1 < rows.count, continuesIntoNextRow == false {
