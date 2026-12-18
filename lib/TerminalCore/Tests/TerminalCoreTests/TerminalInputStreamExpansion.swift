@@ -20,14 +20,14 @@ extension TerminalInputStream {
     /// Feeds a chunk and returns its tokens with every print run and text stretch spelled out per
     /// scalar.
     mutating func expandedFeed(_ bytes: [UInt8]) -> [TerminalStreamAction] {
-        let (actions, stretchScalars) = feedCapturingStretchScalars(bytes)
+        let (actions, stretches) = feedCapturingStretches(bytes)
         var stretchIndex = 0
         return actions.flatMap { action -> [TerminalStreamAction] in
             switch action {
             case let .printASCIIRun(range):
                 return range.map { .print(PrintedScalar(Unicode.Scalar(bytes[$0]))) }
             case let .printTextStretch(range, scalarCount):
-                let stamped = stretchScalars[stretchIndex]
+                let stamped = stretches[stretchIndex].entries
                 stretchIndex += 1
                 var decoder = UTF8Decoder()
                 let decoded = range.compactMap { decoder.next(bytes[$0]).scalar }

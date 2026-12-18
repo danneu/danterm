@@ -108,6 +108,26 @@ struct TerminalTextStretchTests {
             columns: 2, rows: 3,
             input: "a\u{0301}\u{65E5}\u{0301}b\u{2500}\r\n"
         ),
+        // The scratch cap ends a stretch inside its second segment, which started past offset
+        // zero, so the next stretch reopens the same kind on the scalar the cap stopped at
+        // (`plan/261217-2104/PO1`).
+        Scenario(
+            name: "a wide segment after a narrow one, cut in two by the scratch cap",
+            columns: 20, rows: 4,
+            input: "\u{2500}"
+                + String(repeating: "\u{65E5}", count: TerminalInputStream.stretchScalarCap + 3)
+                + "\r\n"
+        ),
+        // Every scalar opens a new segment until the cap, so the stretch holds as many segments as
+        // the scratch admits, then a second stretch carries the rest (`plan/261217-2104/PO1`).
+        Scenario(
+            name: "a full-cap stretch whose kind changes on every scalar, then another stretch",
+            columns: 20, rows: 4,
+            input: String(
+                repeating: "a\u{65E5}\u{0301}\u{2500}",
+                count: TerminalInputStream.stretchScalarCap / 4 + 2
+            ) + "\r\n"
+        ),
     ]
 
     @Test("a fed stretch leaves the terminal the reference feed leaves", arguments: scenarios)

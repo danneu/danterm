@@ -36,9 +36,8 @@ extension PrintedScalar: Equatable {
 /// Which writer a stretch's scalar belongs to, decided once by the stream.
 ///
 /// The stream classifies every scalar it admits, so the writer that can stamp it is already known
-/// when it is stored. Carrying the answer as one byte is what lets the printer find a segment's
-/// extent by comparing kinds instead of re-reading a classification record per scalar
-/// (`research/39/D10`).
+/// when it is stored. The stream records it once per segment, not once per scalar
+/// (`TerminalStretchSegment`).
 enum TerminalStretchSegmentKind: UInt8, Sendable {
     /// A printable ASCII byte, which prints through the invoked GL character set.
     case glByte
@@ -55,28 +54,44 @@ enum TerminalStretchSegmentKind: UInt8, Sendable {
     case single
 }
 
-/// The scratch a text stretch fills: one entry per scalar in each span, at the same offset.
+/// One maximal run of a stretch's scalars that a single writer stamps: the scalars from the end of
+/// the previous segment (or zero) up to `end`, all of `kind`.
+///
+/// The stream knows a boundary at the moment it classifies a scalar whose kind differs from the
+/// open segment's, so it records the boundary then. The printer walks these records and never
+/// compares kinds per scalar. A per-scalar rescan put a loop on every scalar whose speed depended
+/// on register choices in unrelated inlined code, and `9c33c2bf` made it about 9% slower on the
+/// `unicode` arm without touching it (`plan/261217-2104`).
+struct TerminalStretchSegment: Equatable, Sendable {
+    /// The scratch offset one past this segment's last scalar. A stretch holds at most
+    /// `TerminalInputStream.stretchScalarCap` scalars, which fits.
+    let end: UInt16
+    let kind: TerminalStretchSegmentKind
+}
+
+/// The scratch a text stretch fills: its scalars, and the segments that partition them.
 ///
 /// This is what a stretch action hands over -- the range in the action names the bytes, and these
-/// are the scalars they became (`research/39/D9`). Two spans rather than one span of pairs,
-/// because the writers read only scalars and the segment scan reads only kinds: apart, the scalar
-/// span keeps exactly the four-byte shape the bulk writers have always loaded, and a stretch costs
-/// a bulk scalar one extra byte rather than a wider load. Together in one element they cost every
-/// bulk scalar a wider store and a strided load, which is what the `unicode` arm reads.
+/// are the scalars they became (`research/39/D9`). The scalar span keeps exactly the four-byte
+/// shape the bulk writers have always loaded; carrying anything beside each scalar cost every bulk
+/// scalar a wider store and a strided load, which is what the `unicode` arm reads
+/// (`research/39/D10`). The segments end, in order, at the stretch's scalar count, and adjacent
+/// segments never share a kind (`plan/261217-2104/I2`).
 ///
 /// Two spans, but one allocation: `withScratch` carves both out of a single temporary buffer.
 /// A feed pays for the scratch whether or not it holds any text, so a second allocation is a cost
 /// every arm carries and only the text arms earn back -- which is what the `csi` arm reads.
 struct TerminalStretchScratch {
     let scalars: UnsafeMutableBufferPointer<Unicode.Scalar>
-    let kinds: UnsafeMutableBufferPointer<TerminalStretchSegmentKind>
+    let segments: UnsafeMutableBufferPointer<TerminalStretchSegment>
 
     /// Bytes one allocation must hold to back both spans at `TerminalInputStream.stretchScalarCap`
-    /// entries each. The scalar span comes first, so the buffer's own alignment serves it and the
-    /// single-byte kinds need none.
+    /// entries each; a stretch has no more segments than scalars. The scalar span comes first, so
+    /// the buffer's own alignment serves it and the segments, whose alignment is smaller, need
+    /// none.
     static var byteCount: Int {
         TerminalInputStream.stretchScalarCap
-            * (MemoryLayout<Unicode.Scalar>.stride + MemoryLayout<TerminalStretchSegmentKind>.stride)
+            * (MemoryLayout<Unicode.Scalar>.stride + MemoryLayout<TerminalStretchSegment>.stride)
     }
 
     /// Lends one scratch for the length of `body`, from a single temporary allocation.
@@ -91,16 +106,45 @@ struct TerminalStretchScratch {
             let scalarBytes = TerminalInputStream.stretchScalarCap * MemoryLayout<Unicode.Scalar>.stride
             let scalars = UnsafeMutableRawBufferPointer(rebasing: storage[..<scalarBytes])
                 .bindMemory(to: Unicode.Scalar.self)
-            let kinds = UnsafeMutableRawBufferPointer(rebasing: storage[scalarBytes...])
-                .bindMemory(to: TerminalStretchSegmentKind.self)
-            return body(TerminalStretchScratch(scalars: scalars, kinds: kinds))
+            let segments = UnsafeMutableRawBufferPointer(rebasing: storage[scalarBytes...])
+                .bindMemory(to: TerminalStretchSegment.self)
+            return body(TerminalStretchScratch(scalars: scalars, segments: segments))
         }
     }
+}
 
-    /// Stores one scalar and the writer it belongs to at the same offset in both spans.
-    func initializeElement(at offset: Int, to scalar: Unicode.Scalar, kind: TerminalStretchSegmentKind) {
-        scalars.initializeElement(at: offset, to: scalar)
-        kinds.initializeElement(at: offset, to: kind)
+/// Builds one stretch's segment list while the stream classifies its scalars.
+///
+/// The open segment's kind stays in a local value, and a record is written only when the kind
+/// changes or the stretch ends. So a run of one kind costs the stream a compare per scalar and
+/// one store in all.
+struct TerminalStretchSegmentRecorder {
+    private(set) var count = 0
+    private var openKind: TerminalStretchSegmentKind?
+
+    /// Notes that the scalar at `offset` is of `kind`, closing the open segment at `offset` when
+    /// the kind differs.
+    @inline(__always)
+    mutating func admit(
+        _ kind: TerminalStretchSegmentKind,
+        at offset: Int,
+        into scratch: TerminalStretchScratch
+    ) {
+        guard kind != openKind else { return }
+        close(at: offset, into: scratch)
+        openKind = kind
+    }
+
+    /// Writes the open segment, if any, ending at `end`.
+    @inline(__always)
+    mutating func close(at end: Int, into scratch: TerminalStretchScratch) {
+        guard let kind = openKind else { return }
+        scratch.segments.initializeElement(
+            at: count,
+            to: TerminalStretchSegment(end: UInt16(end), kind: kind)
+        )
+        count += 1
+        openKind = nil
     }
 }
 
@@ -131,11 +175,11 @@ enum TerminalStreamAction: Equatable, Sendable {
     /// no scratch and so has no cap.
     ///
     /// Semantically this is one GL print per ASCII entry and one `.print` per other scalar, which
-    /// is what `expandedFeed` expands it to. The printer, not the stream, decides where one
-    /// writer's segment ends inside it.
+    /// is what `expandedFeed` expands it to. The stream decides which writer each segment goes to;
+    /// the writer still decides how much of its segment it can stamp at once.
     ///
     /// The scalars are the first `scalarCount` entries of the scratch the caller passed to
-    /// `nextAction`, each beside the segment kind its classification implies: the stream decoded
+    /// `nextAction`, partitioned into the segments their classifications imply: the stream decoded
     /// and classified them once, so the printer reads neither the range's bytes nor the
     /// classification table to pick a writer for them (`research/39/D9`). The range stays because
     /// it is what makes this a
@@ -242,6 +286,7 @@ struct TerminalInputStream: Equatable, Sendable {
                 var scalarCount = 0
                 // False until a non-ASCII scalar joins and moves the prefix into the scratch.
                 var carriesScratch = false
+                var segments = TerminalStretchSegmentRecorder()
 
                 stretch: while probeIndex < bytes.count {
                     let probeByte = bytes[probeIndex]
@@ -249,10 +294,10 @@ struct TerminalInputStream: Equatable, Sendable {
                     // above consumed every printable ASCII byte before this loop began.
                     if Self.isPrintableASCII(probeByte) {
                         guard scalarCount < Self.stretchScalarCap else { break stretch }
-                        scratch.initializeElement(
+                        segments.admit(.glByte, at: scalarCount, into: scratch)
+                        scratch.scalars.initializeElement(
                             at: scalarCount,
-                            to: Unicode.Scalar(probeByte),
-                            kind: .glByte
+                            to: Unicode.Scalar(probeByte)
                         )
                         scalarCount += 1
                         probeIndex += 1
@@ -277,11 +322,15 @@ struct TerminalInputStream: Equatable, Sendable {
                         // this scalar opens the next one.
                         let asciiCount = stretchEnd - start
                         guard asciiCount < Self.stretchScalarCap else { break stretch }
+                        // The whole prefix is one GL segment. An empty prefix opens none, so no
+                        // segment is ever empty.
+                        if asciiCount > 0 {
+                            segments.admit(.glByte, at: 0, into: scratch)
+                        }
                         for offset in 0..<asciiCount {
-                            scratch.initializeElement(
+                            scratch.scalars.initializeElement(
                                 at: offset,
-                                to: Unicode.Scalar(bytes[start + offset]),
-                                kind: .glByte
+                                to: Unicode.Scalar(bytes[start + offset])
                             )
                         }
                         scalarCount = asciiCount
@@ -292,12 +341,12 @@ struct TerminalInputStream: Equatable, Sendable {
                         // reopens a stretch on them and stamps the same cells.
                         guard scalarCount < Self.stretchScalarCap else { break stretch }
                     }
-                    scratch.initializeElement(
+                    segments.admit(
+                        terminalUnicodeClassification(for: scalar).stretchSegmentKind(of: scalar),
                         at: scalarCount,
-                        to: scalar,
-                        kind: terminalUnicodeClassification(for: scalar)
-                            .stretchSegmentKind(of: scalar)
+                        into: scratch
                     )
+                    scratch.scalars.initializeElement(at: scalarCount, to: scalar)
                     scalarCount += 1
                     probeIndex = scalarEnd
                     stretchEnd = probeIndex
@@ -305,9 +354,9 @@ struct TerminalInputStream: Equatable, Sendable {
 
                 if stretchEnd > start {
                     index = stretchEnd
-                    return carriesScratch
-                        ? .printTextStretch(start..<stretchEnd, scalarCount: scalarCount)
-                        : .printASCIIRun(start..<stretchEnd)
+                    guard carriesScratch else { return .printASCIIRun(start..<stretchEnd) }
+                    segments.close(at: scalarCount, into: scratch)
+                    return .printTextStretch(start..<stretchEnd, scalarCount: scalarCount)
                 }
                 // The stretch admitted nothing, so this byte is one the generic paths below own.
             }

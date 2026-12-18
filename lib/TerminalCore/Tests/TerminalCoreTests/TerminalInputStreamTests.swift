@@ -28,47 +28,51 @@ struct TerminalInputStreamTests {
         #expect(index == bytes.count)
     }
 
-    @Test("ASCII and decoded scalars join one stretch, kept apart by their kinds")
+    @Test("ASCII and decoded scalars join one stretch, kept apart in segments by kind")
     func mixedPrintableTextFormsOneStretch() {
-        // Intent: raw GL bytes and decoded scalars in ground state are one action, and each entry
-        //   carries the kind that decides which writer stamps it.
+        // Intent: raw GL bytes and decoded scalars in ground state are one action, split into
+        //   segments whose kind decides which writer stamps them.
         // Why it exists: the kind is what lets one action carry text the two writers must treat
         //   differently -- a GL byte goes through the invoked character set and a decoded scalar
         //   never does -- so merging them into one token cannot merge their translation rules.
         // Scenario: ASCII surrounds two box-drawing scalars in one chunk.
         let bytes = Array("ab─│cd".utf8)
         var stream = TerminalInputStream()
-        let (actions, stretches) = stream.feedCapturingStretchScalars(bytes)
+        let (actions, stretches) = stream.feedCapturingStretches(bytes)
 
         #expect(actions == [.printTextStretch(0..<10, scalarCount: 6)])
-        #expect(stretches.first?.map(\.scalar) == ["a", "b", "─", "│", "c", "d"])
-        #expect(stretches.first?.map(\.kind) == [
-            .glByte, .glByte, .bulkNarrow, .bulkNarrow, .glByte, .glByte,
+        #expect(stretches.first?.entries.map(\.scalar) == ["a", "b", "─", "│", "c", "d"])
+        #expect(stretches.first?.segments == [
+            TerminalStretchSegment(end: 2, kind: .glByte),
+            TerminalStretchSegment(end: 4, kind: .bulkNarrow),
+            TerminalStretchSegment(end: 6, kind: .glByte),
         ])
     }
 
-    @Test("a stretch carries every width and labels each scalar with its own")
+    @Test("a stretch carries every width and ends a segment where the width changes")
     func stretchCarriesEveryWidth() {
-        // Intent: wide and narrow bulk-safe scalars in one chunk are one action whose entries name
-        //   the width each was classified at.
+        // Intent: wide and narrow bulk-safe scalars in one chunk are one action whose segments
+        //   name the width their scalars were classified at.
         // Why it exists: the printer picks its writer per segment from these kinds, so a stretch
         //   that mislabelled a width would stamp narrow scalars as wide pairs, or the reverse,
         //   with no per-scalar check left to catch it.
         // Scenario: CJK, box drawing and CJK again arrive together in ground state.
         let bytes = Array("日本─│語".utf8)
         var stream = TerminalInputStream()
-        let (actions, stretches) = stream.feedCapturingStretchScalars(bytes)
+        let (actions, stretches) = stream.feedCapturingStretches(bytes)
 
         #expect(actions == [.printTextStretch(0..<15, scalarCount: 5)])
-        #expect(stretches.first?.map(\.kind) == [
-            .bulkWide, .bulkWide, .bulkNarrow, .bulkNarrow, .bulkWide,
+        #expect(stretches.first?.segments == [
+            TerminalStretchSegment(end: 2, kind: .bulkWide),
+            TerminalStretchSegment(end: 4, kind: .bulkNarrow),
+            TerminalStretchSegment(end: 5, kind: .bulkWide),
         ])
     }
 
     @Test("a scalar no writer can stamp stays inside the stretch as a joiner or a single print")
     func stretchCarriesNonBulkScalars() {
         // Intent: a base and the marks that join it reach the grid as one action, with each mark
-        //   carried as a `.zeroWidthJoin` entry rather than ending the stretch.
+        //   carried in a `.zeroWidthJoin` segment rather than ending the stretch.
         // Why it exists: this is the change's whole point -- a cell of a base plus three marks used
         //   to cost four actions, and each action's fixed cost was about half the feed
         //   (`research/39/F20`, `D10`). The kind is also what lets the printer join a whole segment
@@ -76,11 +80,14 @@ struct TerminalInputStreamTests {
         // Scenario: an ASCII base with three combining marks, then a wide base with one.
         let bytes = Array("a\u{0301}\u{0302}\u{0303}日\u{0301}".utf8)
         var stream = TerminalInputStream()
-        let (actions, stretches) = stream.feedCapturingStretchScalars(bytes)
+        let (actions, stretches) = stream.feedCapturingStretches(bytes)
 
         #expect(actions == [.printTextStretch(0..<bytes.count, scalarCount: 6)])
-        #expect(stretches.first?.map(\.kind) == [
-            .glByte, .zeroWidthJoin, .zeroWidthJoin, .zeroWidthJoin, .bulkWide, .zeroWidthJoin,
+        #expect(stretches.first?.segments == [
+            TerminalStretchSegment(end: 1, kind: .glByte),
+            TerminalStretchSegment(end: 4, kind: .zeroWidthJoin),
+            TerminalStretchSegment(end: 5, kind: .bulkWide),
+            TerminalStretchSegment(end: 6, kind: .zeroWidthJoin),
         ])
     }
 
@@ -94,10 +101,11 @@ struct TerminalInputStreamTests {
         // Scenario: an emoji-presentation and a text-presentation selector beside a combining mark.
         let bytes = Array("\u{00A9}\u{FE0F}\u{00A9}\u{FE0E}\u{0301}".utf8)
         var stream = TerminalInputStream()
-        let (_, stretches) = stream.feedCapturingStretchScalars(bytes)
+        let (_, stretches) = stream.feedCapturingStretches(bytes)
 
-        #expect(stretches.first?.map(\.kind) == [
-            .single, .single, .single, .single, .zeroWidthJoin,
+        #expect(stretches.first?.segments == [
+            TerminalStretchSegment(end: 4, kind: .single),
+            TerminalStretchSegment(end: 5, kind: .zeroWidthJoin),
         ])
     }
 
@@ -136,9 +144,16 @@ struct TerminalInputStreamTests {
         #expect(bytes.count == (cap + 1) * 3)
 
         var stream = TerminalInputStream()
-        #expect(stream.feed(bytes) == [
+        let (actions, stretches) = stream.feedCapturingStretches(bytes)
+        #expect(actions == [
             .printTextStretch(0..<(cap * 3), scalarCount: cap),
             .printTextStretch((cap * 3)..<bytes.count, scalarCount: 1),
+        ])
+        // The cap closes the open segment where the scratch ends, and the next stretch reopens the
+        // same kind.
+        #expect(stretches.map(\.segments) == [
+            [TerminalStretchSegment(end: UInt16(cap), kind: .bulkNarrow)],
+            [TerminalStretchSegment(end: 1, kind: .bulkNarrow)],
         ])
 
         var expandingStream = TerminalInputStream()
@@ -146,6 +161,30 @@ struct TerminalInputStreamTests {
             expandingStream.expandedFeed(bytes)
                 == Array(repeating: .print(PrintedScalar(scalar)), count: cap + 1)
         )
+    }
+
+    @Test("a stretch whose kind changes on every scalar fills the scratch with one-scalar segments")
+    func alternatingKindsFillTheSegmentSpan() {
+        // Intent: when every scalar's kind differs from the last, a full-cap stretch records one
+        //   segment per scalar, and the next stretch starts its own list from zero.
+        // Why it exists: this is the most segments a stretch can hold, so it is where a segment
+        //   list sized smaller than the scalar cap, or a recorder that carried its open kind
+        //   across stretches, would show (`plan/261217-2104/PO2`).
+        // Scenario: GL byte, wide, combining mark and box drawing repeat past the cap.
+        let cap = TerminalInputStream.stretchScalarCap
+        let cycle: [TerminalStretchSegmentKind] = [.glByte, .bulkWide, .zeroWidthJoin, .bulkNarrow]
+        let bytes = Array(String(repeating: "a\u{65E5}\u{0301}\u{2500}", count: cap / 4 + 1).utf8)
+
+        var stream = TerminalInputStream()
+        let (actions, stretches) = stream.feedCapturingStretches(bytes)
+
+        #expect(actions.count == 2)
+        #expect(stretches.first?.segments == (0..<cap).map {
+            TerminalStretchSegment(end: UInt16($0 + 1), kind: cycle[$0 % 4])
+        })
+        #expect(stretches.last?.segments == (0..<4).map {
+            TerminalStretchSegment(end: UInt16($0 + 1), kind: cycle[$0])
+        })
     }
 
     @Test("an ASCII prefix the scratch cannot hold is its own uncapped run")

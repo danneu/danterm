@@ -8396,14 +8396,15 @@ public struct Terminal: Equatable, Sendable {
         }
     }
 
-    /// Spends one text stretch, walking it once and handing each maximal segment of one kind to
-    /// the writer for that kind.
+    /// Spends one text stretch, handing each of its segments to the writer for that segment's
+    /// kind.
     ///
-    /// This reads no bytes of the chunk and no classification table to pick a writer: the stream
-    /// decoded and classified each of the stretch's scalars once, and this is where they are spent
-    /// (`research/39/D9`, `research/39/D10`). Segmenting here rather than in the stream is what
-    /// lets one action carry text of every classification -- a base and its marks reach the grid
-    /// as one action instead of four -- while the writers keep the boundaries they need.
+    /// This reads no bytes of the chunk, no classification table and no per-scalar kind to pick a
+    /// writer: the stream decoded and classified each of the stretch's scalars once and recorded
+    /// where each kind's run ends, and this is where they are spent (`research/39/D9`,
+    /// `research/39/D10`, `plan/261217-2104`). That is what lets one action carry text of every
+    /// classification -- a base and its marks reach the grid as one action instead of four --
+    /// while the writers keep the boundaries they need.
     ///
     /// The break decision stays with `print`: a scalar no bulk writer can stamp costs one
     /// single-scalar print, which is the only thing that owns the grid state a join depends on.
@@ -8411,25 +8412,29 @@ public struct Terminal: Equatable, Sendable {
         _ scratch: TerminalStretchScratch,
         scalarCount: Int
     ) {
-        var index = 0
-        while index < scalarCount {
-            switch scratch.kinds[index] {
+        var start = 0
+        var segmentIndex = 0
+        while start < scalarCount {
+            let segment = scratch.segments[segmentIndex]
+            segmentIndex += 1
+            let end = Int(segment.end)
+            switch segment.kind {
             case .glByte:
-                index = printGLSegment(scratch, from: index, upTo: scalarCount)
+                printGLSegment(scratch, from: start, upTo: end)
             case .bulkNarrow:
-                index = printBulkSegment(scratch, from: index, upTo: scalarCount, isWide: false)
+                printBulkSegment(scratch, from: start, upTo: end, isWide: false)
             case .bulkWide:
-                index = printBulkSegment(scratch, from: index, upTo: scalarCount, isWide: true)
+                printBulkSegment(scratch, from: start, upTo: end, isWide: true)
             case .zeroWidthJoin:
-                index = printJoinSegment(scratch, from: index, upTo: scalarCount)
+                printJoinSegment(scratch, from: start, upTo: end)
             case .single:
-                print(scratch.scalars[index])
-                index += 1
+                for index in start..<end { print(scratch.scalars[index]) }
             }
+            start = end
         }
     }
 
-    /// Prints the maximal run of GL bytes at `start`, and returns where it ended.
+    /// Prints one segment of GL bytes, `start..<end`.
     ///
     /// The GL half of `printASCIIRun`, reading the stretch's scratch rather than the chunk: the
     /// same loop contract -- `printBulkNarrow` takes a prefix or declines, and whatever it
@@ -8443,23 +8448,20 @@ public struct Terminal: Equatable, Sendable {
         _ scratch: TerminalStretchScratch,
         from start: Int,
         upTo end: Int
-    ) -> Int {
-        var segmentEnd = start
-        while segmentEnd < end, scratch.kinds[segmentEnd] == .glByte { segmentEnd += 1 }
-
+    ) {
         var index = start
-        while index < segmentEnd {
+        while index < end {
             let charset = charsets[charsets.invokedSlot]
             // The supplier reads a `let` rather than `index` itself: capturing the loop's own
             // counter would make the closure mutate the value it is indexing with.
             let requestStart = index
             let taken: Int
             if charset == .ascii {
-                taken = printBulkNarrow(runCount: segmentEnd - index) { offset in
+                taken = printBulkNarrow(runCount: end - index) { offset in
                     scratch.scalars[requestStart + offset]
                 }
             } else {
-                taken = printBulkNarrow(runCount: segmentEnd - index) { offset in
+                taken = printBulkNarrow(runCount: end - index) { offset in
                     charset.translate(Self.glByte(of: scratch.scalars[requestStart + offset]))
                 }
             }
@@ -8470,14 +8472,11 @@ public struct Terminal: Equatable, Sendable {
                 index += taken
             }
         }
-        return segmentEnd
     }
 
-    /// Prints the maximal run of bulk-printable scalars of one width at `start`, and returns where
-    /// it ended.
+    /// Prints one segment of bulk-printable scalars of one width, `start..<end`.
     ///
-    /// The stream cut a run where the width changed; the stretch carries every width, so the cut
-    /// is made here instead -- one segment is one width, and the width picks the writer once for
+    /// The stream ends a segment where the width changes, so the width picks the writer once for
     /// the whole segment rather than per scalar. The loop contract is `printASCIIRun`'s: take a
     /// prefix or decline, and whatever is declined costs one scalar through `print`.
     private mutating func printBulkSegment(
@@ -8485,17 +8484,13 @@ public struct Terminal: Equatable, Sendable {
         from start: Int,
         upTo end: Int,
         isWide: Bool
-    ) -> Int {
-        let kind: TerminalStretchSegmentKind = isWide ? .bulkWide : .bulkNarrow
-        var segmentEnd = start
-        while segmentEnd < end, scratch.kinds[segmentEnd] == kind { segmentEnd += 1 }
-
+    ) {
         // A writer stamps into one row, so each request stops at the most cells a row can hold for
         // this width. `Terminal.minimumColumns` is 2, so a wide cap is never zero.
         let requestScalarCap = isWide ? columnCount / 2 : columnCount
         var index = start
-        while index < segmentEnd {
-            let requestCount = min(segmentEnd - index, requestScalarCap)
+        while index < end {
+            let requestCount = min(end - index, requestScalarCap)
             // The supplier reads a `let` rather than `index` itself: capturing the loop's own
             // counter would make the closure mutate the value it is indexing with.
             let requestStart = index
@@ -8512,11 +8507,9 @@ public struct Terminal: Equatable, Sendable {
                 index += taken
             }
         }
-        return segmentEnd
     }
 
-    /// Joins the maximal run of zero-width scalars at `start` to the open cluster in one pass, and
-    /// returns where it ended.
+    /// Joins one segment of zero-width scalars, `start..<end`, to the open cluster in one pass.
     ///
     /// Everything `print`/`appendToOpenClusterIfJoined` pay per scalar that does not change between
     /// the joiners of one segment is paid once here: the grid-context recovery, the three checks
@@ -8534,16 +8527,13 @@ public struct Terminal: Equatable, Sendable {
         _ scratch: TerminalStretchScratch,
         from start: Int,
         upTo end: Int
-    ) -> Int {
-        var segmentEnd = start
-        while segmentEnd < end, scratch.kinds[segmentEnd] == .zeroWidthJoin { segmentEnd += 1 }
-
+    ) {
         let contextWasRecovered = recoverClusterContextFromGridIfNeeded()
         guard var context = clusterContext else {
             // Nothing to join. Each scalar still goes through `print`, which retries the recovery
             // for itself, so a segment with no open cluster costs exactly what it costs today.
-            for index in start..<segmentEnd { print(scratch.scalars[index]) }
-            return segmentEnd
+            for index in start..<end { print(scratch.scalars[index]) }
+            return
         }
         let target = context.target
         guard screen.rows.indices.contains(target.row),
@@ -8555,8 +8545,8 @@ public struct Terminal: Equatable, Sendable {
             // The scalar that found it is dropped with it; the rest re-enter through `print`, which
             // recovers a context from the grid for them.
             clusterContext = nil
-            for index in (start + 1)..<segmentEnd { print(scratch.scalars[index]) }
-            return segmentEnd
+            for index in (start + 1)..<end { print(scratch.scalars[index]) }
+            return
         }
 
         // Both are checked once for the whole segment: the base scalar cannot disappear from a cell
@@ -8564,7 +8554,7 @@ public struct Terminal: Equatable, Sendable {
         var baseWasRead = false
         var inspectionWasInvalidated = false
         var index = start
-        while index < segmentEnd {
+        while index < end {
             let scalar = scratch.scalars[index]
             let classification = terminalUnicodeClassification(for: scalar)
             var nextBreakState = context.breakState
@@ -8578,8 +8568,8 @@ public struct Terminal: Equatable, Sendable {
                 // call does not survive the refusal, and the scalars after it recover their own.
                 if contextWasRecovered, index == start {
                     clusterContext = nil
-                    for rest in (index + 1)..<segmentEnd { print(scratch.scalars[rest]) }
-                    return segmentEnd
+                    for rest in (index + 1)..<end { print(scratch.scalars[rest]) }
+                    return
                 }
                 index += 1
                 continue
@@ -8589,8 +8579,8 @@ public struct Terminal: Equatable, Sendable {
                     .firstScalar(of: screen.rows[target.row].cells[target.column]) != nil
                 else {
                     clusterContext = nil
-                    for rest in (index + 1)..<segmentEnd { print(scratch.scalars[rest]) }
-                    return segmentEnd
+                    for rest in (index + 1)..<end { print(scratch.scalars[rest]) }
+                    return
                 }
                 baseWasRead = true
             }
@@ -8624,7 +8614,6 @@ public struct Terminal: Equatable, Sendable {
             index += 1
         }
         clusterContext = context
-        return segmentEnd
     }
 
     /// `rememberAdoptedCluster` for the segment join, which holds its context in a local.
