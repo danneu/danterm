@@ -2528,6 +2528,9 @@ public struct Terminal: Equatable, Sendable {
     }
 
     private mutating func applySemanticSynchronizationState(_ options: [UInt8]) {
+        if semanticPromptOption("origin", in: options) == "1" {
+            modes.isOriginMode = true
+        }
         if let redraw = semanticPromptOption("redraw", in: options) {
             switch redraw {
             case "0": promptRedrawMode = .disabled
@@ -3169,12 +3172,10 @@ public struct Terminal: Equatable, Sendable {
                 terminal.clearPromptForResizeIfNeeded()
             }
             terminal.resizePrimaryScreen(columns: columns, rows: rows)
-            if terminal.clampScreenCursorState(
+            terminal.isPendingWrap = terminal.clampScreenCursorState(
                 &terminal.screen,
                 cursorIsPendingWrap: terminal.isPendingWrap
-            ) == false {
-                terminal.isPendingWrap = false
-            }
+            )
         }
         resizeAlternateScreen(columns: columns, rows: rows, oldColumnCount: oldColumnCount)
 
@@ -7158,8 +7159,10 @@ public struct Terminal: Equatable, Sendable {
         case 5:
             appendReply(isDECPrivate ? "\u{1B}[?0n" : "\u{1B}[0n")
         case 6:
-            let row = screen.cursor.row - positioningOriginRow + 1
-            let column = screen.cursor.column - positioningOriginColumn + 1
+            // DECRC can put the cursor before the origin. xterm sends the resulting
+            // offsets as unsigned shorts (references/xterm/charproc.c#unparseseq).
+            let row = UInt16(truncatingIfNeeded: screen.cursor.row - positioningOriginRow + 1)
+            let column = UInt16(truncatingIfNeeded: screen.cursor.column - positioningOriginColumn + 1)
             let prefix = isDECPrivate ? "?" : ""
             appendReply("\u{1B}[\(prefix)\(row);\(column)R")
         default:
@@ -8082,13 +8085,12 @@ public struct Terminal: Equatable, Sendable {
                 oldColumnCount: oldColumnCount
             )
             swap(&alternate, &screen)
-            isPendingWrap = isPendingWrap && keepsPendingWrap
+            isPendingWrap = keepsPendingWrap
             screenOwnership = .alternateLive(primary: primary)
         }
     }
 
-    /// Resizes an alternate grid in place and says whether its cursor could keep a pending
-    /// wrap, which only the caller knows to be live.
+    /// Resizes an alternate grid in place and returns its surviving live wrap.
     private mutating func resizeAlternateState(
         _ alternate: inout ScreenState,
         cursorIsPendingWrap: Bool,
@@ -8105,46 +8107,38 @@ public struct Terminal: Equatable, Sendable {
         if columns != oldColumnCount {
             alternate.control.savedCursor.isPendingWrap = false
         }
-        let cursorStays = clampScreenCursorState(&alternate, cursorIsPendingWrap: cursorIsPendingWrap)
-        return columns == oldColumnCount && cursorStays
+        return clampScreenCursorState(
+            &alternate,
+            cursorIsPendingWrap: columns == oldColumnCount && cursorIsPendingWrap
+        )
     }
 
-    /// Clamps a screen's cursor and saved slot into the resized grid, and says whether the
-    /// cursor stayed where a pending wrap could still sit.
-    ///
-    /// A pending wrap stays only where it was latched: on the last column of the same row. A
-    /// clamp that moves the position to another row leaves the wrap over a cell that never
-    /// reached the margin. The slot's own flag is settled here; the live flag belongs to the
-    /// terminal, so the caller clears it, and only when this screen is the live one.
+    /// Returns the live wrap that survives resize. The saved slot owns its own wrap.
     private func clampScreenCursorState(
         _ screen: inout ScreenState,
         cursorIsPendingWrap: Bool
     ) -> Bool {
-        let cursorRow = screen.cursor.row
-        let savedRow = screen.control.savedCursor.position.row
-        clampPosition(&screen.cursor, isPendingWrap: cursorIsPendingWrap, in: screen.rows)
-        clampPosition(
+        screen.control.savedCursor.isPendingWrap = clampPosition(
             &screen.control.savedCursor.position,
             isPendingWrap: screen.control.savedCursor.isPendingWrap,
             in: screen.rows
         )
-        screen.control.savedCursor.isPendingWrap = screen.control.savedCursor.isPendingWrap
-            && screen.control.savedCursor.position.row == savedRow
-            && screen.control.savedCursor.position.column == columnCount - 1
-        return screen.cursor.row == cursorRow && screen.cursor.column == columnCount - 1
+        return clampPosition(&screen.cursor, isPendingWrap: cursorIsPendingWrap, in: screen.rows)
     }
 
+    /// Only a wrap that survives at its original position may keep the cursor on a wide tail.
     private func clampPosition(
         _ position: inout CellPosition,
         isPendingWrap: Bool,
         in grid: Deque<GridRow>
-    ) {
+    ) -> Bool {
+        if isPendingWrap, grid.indices.contains(position.row), position.column == columnCount - 1 {
+            return true
+        }
         position.row = min(max(position.row, 0), rowCount - 1)
         position.column = min(max(position.column, 0), columnCount - 1)
-        if isPendingWrap, position.column == columnCount - 1 {
-            return
-        }
         movePositionOffWideTail(&position, in: grid)
+        return false
     }
 
     private func movePositionOffWideTail(_ position: inout CellPosition, in grid: Deque<GridRow>) {

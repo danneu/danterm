@@ -452,6 +452,20 @@ struct TerminalAlternateScreenTests {
         #expect(restore.geometry.cursor?.column == 1)
     }
 
+    @Test("discarding a pending wrap on alternate resize moves the cursor off a wide tail")
+    func discardedWrapAvoidsWideTail() throws {
+        for (columns, rows) in [(4, 2), (6, 1)] {
+            var terminal = try #require(Terminal(columns: 6, rows: 2))
+            let text = columns == 4 ? "ab界cd" : "abcd界\r\n123456"
+            terminal.feed(Array("\u{1B}[?47h\(text)".utf8))
+            #expect(terminal.geometry.cursor?.isPendingWrap == true)
+            terminal.resize(columns: columns, rows: rows)
+            #expect(terminal.geometry.cursor == TerminalCursor(row: 0, column: columns - 2, isPendingWrap: false))
+            terminal.feed(Array("X".utf8))
+            #expect(terminal.screenText == (columns == 4 ? "abX \n    " : "abcdX "))
+        }
+    }
+
     @Test("inactive screens resize their grids and saved cursors from either active side")
     func inactiveScreenResizeClampsSavedCursors() throws {
         // Intent: resize updates both retained grids and each grid's saved cursor locally -- the

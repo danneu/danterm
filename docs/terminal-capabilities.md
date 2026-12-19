@@ -168,13 +168,20 @@ no reach beyond its own pane: they change only how rows wrap, how the next
 print behaves, and how the prompt redraws, which the program could also change
 with ordinary output.
 
-Three keys act on the cursor's row or the cursor itself:
+The following keys act on the cursor's row or the cursor itself.
 
 | key | values | effect |
 |---|---|---|
+| `origin` | `1` | Enables origin mode without moving the cursor or clearing a pending wrap. |
 | `mark` | `none`, `prompt`, `continuation`, `output`, `vacated` | Sets the semantic mark of the cursor's row. |
 | `wrap` | `hard`, `soft`, `stale`, `hard-erased`, `wide`, `hard-wide` | Sets the cursor row's wrap claim and its margin provenance (see below). |
 | `pending-wrap` | `1` | Latches a pending wrap, but only when the cursor is on the column where a print would wrap. Elsewhere the key does nothing. |
+
+DECRC can restore a cursor above or left of the current margins. The encoder
+positions the live cursor in absolute coordinates before sending `origin=1`.
+Ordinary DECOM would move the cursor back to the origin. For CPR and DECCPR,
+DanTerm sends origin-relative positions as unsigned 16-bit parameters, as
+xterm does (`references/xterm/charproc.c#unparseseq`).
 
 Each `wrap` value sets two fields of the row together. One is the wrap claim:
 whether the row's line continues on the next row. The other is the margin

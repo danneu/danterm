@@ -404,6 +404,14 @@ struct TerminalLeftRightMarginTests {
         }
     }
 
+    @Test("cursor reports before the origin use xterm's unsigned parameters")
+    func reportsBeforeOrigin() throws {
+        var terminal = try #require(Terminal(columns: 8, rows: 5))
+        terminal.feed(Array("\u{1B}[?6h\u{1B}7\u{1B}[3;5r\u{1B}[?69h\u{1B}[4;8s\u{1B}8".utf8))
+        #expect(Self.reply(&terminal, "\u{1B}[6n") == "\u{1B}[65535;65534R")
+        #expect(Self.reply(&terminal, "\u{1B}[?6n") == "\u{1B}[?65535;65534R")
+    }
+
     // MARK: - Cell content across a move
 
     @Test("a rectangle scroll keeps clusters and blanks both halves of each cut wide pair")

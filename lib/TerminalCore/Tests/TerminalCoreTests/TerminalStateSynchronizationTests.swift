@@ -390,6 +390,21 @@ struct TerminalStateSynchronizationTests {
         }
     }
 
+    @Test("a live cursor restored above and left of the origin survives reconnect")
+    func liveCursorBeforeOriginRoundTrips() throws {
+        var source = try #require(Terminal(columns: 8, rows: 5))
+        source.feed(Array("\u{1B}[?6h\u{1B}7\u{1B}[3;5r\u{1B}[?69h\u{1B}[4;8s\u{1B}8".utf8))
+        #expect(source.geometry.cursor == TerminalCursor(row: 0, column: 0, isPendingWrap: false))
+        var replica = try replicate(source)
+        #expect(replica.geometry.cursor == source.geometry.cursor)
+        expectSameMarginState(replica, source)
+
+        let continuation = Array("X\u{1B}[HY".utf8)
+        source.feed(continuation)
+        replica.feed(continuation)
+        #expect(replica.screenText == source.screenText)
+    }
+
     @Test("a saved cursor outside narrowed margins replays unclamped")
     func savedCursorOutsideMarginsReplaysUnclamped() throws {
         // Intent: a saved cursor that lies outside the margins because it was saved before they

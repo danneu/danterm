@@ -263,7 +263,7 @@ struct TerminalStateSynchronizationEncoder {
     ) {
         writer.append("\u{1B}[3g")
         for column in tabStops {
-            writer.append(cursorPosition(row: 0, column: column, originMode: false))
+            writer.append(cursorPosition(row: 0, column: column))
             writer.append("\u{1B}H")
         }
 
@@ -281,15 +281,14 @@ struct TerminalStateSynchronizationEncoder {
         appendKittyKeyboardStack(for: targetScreen, to: &writer)
         writer.append(styleSequence(currentStyle))
         writer.setHyperlink(hyperlinkPen.flatMap { hyperlinkTargets[$0] })
-        let liveColumnOrigin = modes.isOriginMode ? scrollingRectangle.columns.lowerBound : 0
-        writer.append(cursorPosition(
-            row: targetScreen.cursor.row,
-            column: targetScreen.cursor.column,
-            originMode: modes.isOriginMode,
-            columnOrigin: liveColumnOrigin
-        ))
+        // DECRC can leave the live cursor above or left of the origin. CUP cannot
+        // reach it under DECOM, and setting DECOM normally would home it again.
+        writer.append(cursorPosition(row: targetScreen.cursor.row, column: targetScreen.cursor.column))
         if isPendingWrap {
             appendLivePendingWrap(at: targetScreen.cursor, to: &writer)
+        }
+        if modes.isOriginMode {
+            writer.append("\u{1B}]133;S;origin=1\u{7}")
         }
         appendSemanticState(targetScreen, to: &writer)
         writer.appendRowState(targetScreen.rows[targetScreen.cursor.row])
@@ -366,8 +365,7 @@ struct TerminalStateSynchronizationEncoder {
         writer.append(styleSequence(saved.style))
         writer.append(cursorPosition(
             row: saved.position.row,
-            column: saved.position.column,
-            originMode: false
+            column: saved.position.column
         ))
         if saved.isPendingWrap {
             writer.append(" ")
@@ -452,12 +450,7 @@ struct TerminalStateSynchronizationEncoder {
             "a pending wrap under narrowed margins must have latched at them"
         )
         appendLatchingMargins(rightColumn: cursor.column, to: &writer)
-        writer.append(cursorPosition(
-            row: cursor.row,
-            column: cursor.column,
-            originMode: modes.isOriginMode,
-            columnOrigin: 0
-        ))
+        writer.append(cursorPosition(row: cursor.row, column: cursor.column))
         writer.append(pendingWrapSequence)
         writer.append(decPrivateModeSequence(.leftRightMargins, enabled: false))
         if modes.isLeftRightMarginMode {
@@ -490,7 +483,9 @@ struct TerminalStateSynchronizationEncoder {
             }
             switch policy.state {
             case .stored(let keyPath):
-                writer.append(decPrivateModeSequence(mode, enabled: modes[keyPath: keyPath]))
+                // Keep the last CUP absolute even when the source uses origin mode.
+                let enabled = mode != .origin && modes[keyPath: keyPath]
+                writer.append(decPrivateModeSequence(mode, enabled: enabled))
             case .mouseTracking:
                 // The trio is mutually exclusive, so it is one block, not one sequence per
                 // mode: a per-mode walk would reset whichever mode it had just selected.
@@ -625,14 +620,8 @@ struct TerminalStateSynchronizationEncoder {
         }
     }
 
-    private func cursorPosition(
-        row: Int,
-        column: Int,
-        originMode: Bool,
-        columnOrigin: Int = 0
-    ) -> String {
-        let reportedRow = originMode ? row - scrollingRectangle.rows.lowerBound : row
-        return "\u{1B}[\(reportedRow + 1);\(column - columnOrigin + 1)H"
+    private func cursorPosition(row: Int, column: Int) -> String {
+        "\u{1B}[\(row + 1);\(column + 1)H"
     }
 
     private func cursorStyleSequence(shape: TerminalCursorShape, blinking: Bool) -> String {
