@@ -4,7 +4,7 @@
   fetchzip,
 }:
 let
-  version = "0.1.29";
+  version = "0.1.30";
 in
 # stdenvNoCC: no compiler needed — we install a pre-built .app bundle from GitHub Releases.
 stdenvNoCC.mkDerivation {
@@ -12,7 +12,7 @@ stdenvNoCC.mkDerivation {
   inherit version;
   src = fetchzip {
     url = "https://github.com/danneu/danterm/releases/download/v${version}/DanTerm-${version}.zip";
-    sha256 = "sha256-EYlfomIw5T42hjRBHsh6Y0J/dU2IxRyT8z1k0P54vyo=";
+    sha256 = "sha256-59JcwKmd+TgQpkXBWe8zIo5/NJ+dlH6UZPCsUCPMDsE=";
   };
   installPhase = ''
     mkdir -p "$out/Applications/DanTerm.app"
